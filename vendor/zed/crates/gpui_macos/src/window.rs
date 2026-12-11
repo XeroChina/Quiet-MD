@@ -1,6 +1,6 @@
 use crate::{
-    BoolExt, MacDisplay, MetalFrames, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
-    TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
+    BoolExt, MacDisplay, MetalFrames, NSRange, NSStringExt, TISCopyCurrentASCIICapableKeyboardInputSource,
+    TISCopyCurrentKeyboardInputSource, TISGetInputSourceProperty, TISSelectInputSource, WindowFrameSource, events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     ns_string, renderer,
 };
@@ -2296,6 +2296,48 @@ impl PlatformWindow for MacWindow {
         })
     }
 
+    fn set_ime_active(&self, active: bool) {
+        // quiet.md: the input source is the whole system's, so one window at a time holds it: the one
+        // that turned the input method off, with the source to give back (null when it was already
+        // an ASCII one). Another window's `true` (each window calls every frame) leaves it alone.
+        static HELD: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+        let view = self.0.lock().native_view.as_ptr() as usize;
+        let mut held = HELD.lock();
+        unsafe {
+            if !active {
+                if let Some((owner, _)) = held.as_mut() {
+                    *owner = view;
+                    return;
+                }
+                let input_context: *mut AnyObject = msg_send![view as *mut AnyObject, inputContext];
+                if !input_context.is_null() {
+                    let _: () = msg_send![input_context, discardMarkedText];
+                }
+                let mut saved = 0;
+                if is_ime_input_source_active() {
+                    let current = TISCopyCurrentKeyboardInputSource();
+                    let ascii = TISCopyCurrentASCIICapableKeyboardInputSource();
+                    if !ascii.is_null() {
+                        TISSelectInputSource(ascii);
+                        CFRelease(ascii as CFTypeRef);
+                        saved = current as usize;
+                    } else if !current.is_null() {
+                        CFRelease(current as CFTypeRef);
+                    }
+                }
+                *held = Some((view, saved));
+            } else if let Some((owner, saved)) = *held
+                && owner == view
+            {
+                *held = None;
+                if saved != 0 {
+                    TISSelectInputSource(saved as *mut AnyObject);
+                    CFRelease(saved as CFTypeRef);
+                }
+            }
+        }
+    }
+
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
         let executor = self.0.lock().foreground_executor.clone();
         executor
@@ -2727,8 +2769,29 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             CursorStyle::DragLink => msg_send![class!(NSCursor), dragLinkCursor],
             CursorStyle::DragCopy => msg_send![class!(NSCursor), dragCopyCursor],
             CursorStyle::ContextualMenu => msg_send![class!(NSCursor), contextualMenuCursor],
+            CursorStyle::None => blank_cursor(),
+            // Undocumented, as the resize ones above (WebKit's CSS `move`)
+            CursorStyle::Move => msg_send![class!(NSCursor), _moveCursor],
         }
     }
+}
+
+/// A cursor with nothing to show (`CursorStyle::None`): an empty 1×1 image, made once. Hiding
+/// with `+[NSCursor hide]` would be the whole app's and counted, and outlast the window.
+///
+/// # Safety
+///
+/// Must be called on the AppKit main thread.
+unsafe fn blank_cursor() -> *mut AnyObject {
+    static BLANK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // SAFETY: NSImage and NSCursor are created on the main thread and kept for the process.
+    *BLANK.get_or_init(|| unsafe {
+        let image: *mut AnyObject = msg_send![class!(NSImage), alloc];
+        let image: *mut AnyObject = msg_send![image, initWithSize: NSSize::new(1., 1.)];
+        let cursor: *mut AnyObject = msg_send![class!(NSCursor), alloc];
+        let cursor: *mut AnyObject = msg_send![cursor, initWithImage: image, hotSpot: NSPoint::new(0., 0.)];
+        cursor as usize
+    }) as *mut AnyObject
 }
 
 extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
@@ -2895,6 +2958,9 @@ extern "C" fn handle_key_event(
                     .as_ref()
                     .is_some_and(|key_char| key_char.chars().all(|c| !c.is_control()))
                 && !key_down_event.keystroke.modifiers.control
+                // quiet.md: let Option shortcuts match before an idle IME inserts text.
+                // Unbound Option keys still fall through to the input context below.
+                && !key_down_event.keystroke.modifiers.alt
                 && !key_down_event.keystroke.modifiers.function
                 && !key_down_event.keystroke.modifiers.platform
                 && unsafe { is_ime_input_source_active() }

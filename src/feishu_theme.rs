@@ -83,32 +83,7 @@ pub mod ud {
     }
 }
 
-fn shadow(a: f32, y: f32, blur: f32, spread: f32) -> BoxShadow {
-    let a = if crate::theme::dark() { (a * 3.).min(0.6) } else { a };
-    BoxShadow { color: rgbaf(31, 35, 41, a), offset: point(px(0.), px(y)), blur_radius: px(blur), spread_radius: px(spread), inset: false }
-}
-
-/// Dropdowns and the slash / block menus (`shadow.popover`: 0 4 8).
-pub fn shadow_menu() -> Vec<BoxShadow> {
-    vec![shadow(0.1, 4., 8., 0.)]
-}
-
-/// Second-level panels, search popups, toasts (0 6 24).
-pub fn shadow_panel() -> Vec<BoxShadow> {
-    vec![shadow(0.1, 6., 24., 0.)]
-}
-
-/// Modal dialogs (0 8 24 4 at .12).
-pub fn shadow_dialog() -> Vec<BoxShadow> {
-    vec![shadow(0.12, 8., 24., 4.)]
-}
-
-/// `--shadow-s4-down`: the 「…」 menu, home menus, the icon picker.
-pub fn shadow_s4_down() -> Vec<BoxShadow> {
-    vec![shadow(0.04, 8., 24., 8.), shadow(0.04, 6., 12., 0.), shadow(0.06, 4., 8., -8.)]
-}
-
-pub const UI_FONT: &str = crate::theme::UI_FONT;
+pub use crate::theme::{ui_family, DOC_UI_FONT};
 #[cfg(not(any(target_os = "linux", target_family = "wasm")))]
 pub const MONO_FONT: &str = "Menlo";
 #[cfg(any(target_os = "linux", target_family = "wasm"))]
@@ -121,9 +96,10 @@ impl Theme {
     pub fn text_caption() -> Hsla { c(ud::N600) }
     pub fn text_placeholder() -> Hsla { c(ud::N500) }
     pub fn block_placeholder() -> Hsla { c(ud::N400) }
-    pub fn text_disabled() -> Hsla { c(ud::N400) }
+    /// Dark mode: N400 mirrors to L 0.41 and vanishes on raised surfaces (GitHub #319); take the base theme's.
+    pub fn text_disabled() -> Hsla { if crate::theme::dark() { crate::theme::Theme::text_disabled() } else { c(ud::N400) } }
     pub fn text_code() -> Hsla { c(ud::N800) }
-    pub fn link() -> Hsla { c(ud::B500) }
+    pub fn link() -> Hsla { crate::theme::lift(c(ud::B500), 4.5) }
     pub fn primary() -> Hsla { c(ud::B600) }
     pub fn primary_500() -> Hsla { c(ud::B500) }
     /// `--primary-fill-solid-01`.
@@ -158,7 +134,6 @@ impl Theme {
     pub fn block_bg_area() -> Hsla { ta(100, 106, 115, 0.05) }
     /// Done to-do text: text-caption at the 0.7 opacity used on done spans.
     pub fn todo_done() -> Hsla { ta(100, 106, 115, 0.7) }
-    pub fn scrollbar_thumb() -> Hsla { ta(31, 35, 41, 0.3) }
     pub fn shadow() -> Hsla { ta(31, 35, 41, 0.10) }
     /// `--B200`: ring of a code block / callout whose handle menu is open.
     pub fn code_hover_ring() -> Hsla { c(ud::B200) }
@@ -174,6 +149,10 @@ impl Theme {
     pub fn danger_bar() -> Hsla { c(ud::R350) }
     pub fn danger_cell() -> Hsla { c(ud::R50) }
     pub fn danger() -> Hsla { c(ud::R400) }
+    /// 拼写检查's wavy line under a misspelled word (`--R400`).
+    pub fn spelling() -> Hsla { c(ud::R400) }
+    /// The one under a grammar issue: green, as macOS draws it.
+    pub fn grammar() -> Hsla { c(ud::old::G500) }
 }
 
 pub use crate::palette::{HUES, FONT_COLORS, BG_COLORS, CALLOUT_BG_COLORS, CELL_BG_COLORS, bg_canon};
@@ -183,11 +162,22 @@ fn hsla(c: crate::palette::Rgba) -> Hsla {
 }
 
 pub fn text_color(name: &str) -> Option<Hsla> {
-    crate::palette::text_color(name).map(hsla)
+    // coloured text reads on the dark page (`theme::lift`)
+    crate::palette::text_color(name).map(|c| crate::theme::lift(hsla(c), 4.5))
 }
 
 pub fn bg_color(name: &str) -> Option<Hsla> {
-    crate::palette::bg_color(name).map(|c| crate::theme::mark(crate::theme::rgbaf(c.r, c.g, c.b, c.a)))
+    let c = crate::palette::bg_color(name)?;
+    if crate::theme::dark() {
+        // Feishu's own dark tokens, row for row (`theme::DARK_MARKS`): 浅灰 is its fainter neutral
+        let (hue, strong) = match name {
+            "light-gray" => ("gray-faint", false),
+            "medium-gray" => ("gray", false),
+            n => n.strip_prefix("light-").map(|h| (h, false)).unwrap_or((n.strip_prefix("medium-").unwrap_or(n), true)),
+        };
+        return crate::theme::dark_mark(hue, strong);
+    }
+    Some(crate::theme::rgbaf(c.r, c.g, c.b, c.a))
 }
 
 pub fn block_bg(name: &str) -> Option<Hsla> {
@@ -242,9 +232,9 @@ pub fn heading_metrics(level: u8) -> BlockMetrics {
 
 pub const TITLE: BlockMetrics = BlockMetrics { size: 34.0, line_height: 55.25, mt: 0.0, mb: 0.0 };
 
-pub use crate::theme::{craft, ca, mix, ta, shadow_button};
+pub use crate::theme::{craft, ca, mix, ta};
 
-impl Theme { pub fn link_hover() -> Hsla { c(ud::old::B600) } }
+impl Theme { pub fn link_hover() -> Hsla { crate::theme::lift(c(ud::old::B600), 4.5) } }
 
 impl Theme { pub fn table_line() -> Hsla { ca(craft::N1000, 0.09) } }
 
@@ -261,6 +251,10 @@ impl Theme { pub fn sidebar_section() -> Hsla { c(0x333739) } }
 impl Theme { pub fn button_border() -> Hsla { ca(craft::N1000, 0.075) } }
 
 impl Theme { pub fn code_chip() -> Hsla { c(0xf8f8f8) } }
+/// 评论's marker: as the base style's (`theme::Theme::comment_bg`).
+impl Theme { pub fn comment_bg() -> Hsla { crate::theme::Theme::comment_bg() } }
+impl Theme { pub fn comment_bg_active() -> Hsla { crate::theme::Theme::comment_bg_active() } }
+impl Theme { pub fn comment_line() -> Hsla { crate::theme::Theme::comment_line() } }
 
 impl Theme { pub fn code_chip_border() -> Hsla { c(0xe2e3e3) } }
 

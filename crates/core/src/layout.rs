@@ -6,7 +6,7 @@ use super::*;
 
 /// Characters no file name may hold on macOS or Windows, and what stands in for them.
 const ILLEGAL: [(char, char); 9] = [('/', '／'), ('\\', '＼'), (':', '：'), ('*', '＊'), ('?', '？'), ('"', '＂'), ('<', '＜'), ('>', '＞'), ('|', '｜')];
-/// Longest name kept, in bytes, before the ` 2` suffix and the extension.
+/// Longest name kept, in bytes, before the ` (2)` suffix and the extension.
 const NAME_BYTES: usize = 120;
 
 /// A title as a file or folder name (no extension): illegal characters become
@@ -35,12 +35,18 @@ pub fn file_name_for(title: &str) -> String {
     s
 }
 
-/// Whether `stem` is `base`, or `base` numbered (`base 2`, `base 3` …) because the name was taken.
+/// Whether `stem` is `base`, or `base` numbered because the name was taken:
+/// `base (2)`, `base (3)` … as made now, or `base 2` as older versions did.
 pub(super) fn name_fits(stem: &str, base: &str) -> bool {
-    stem == base || stem.strip_prefix(base).and_then(|r| r.strip_prefix(' ')).is_some_and(|n| !n.starts_with('0') && n.parse::<u32>().is_ok_and(|n| n >= 2))
+    let number = |n: &str| !n.starts_with('0') && n.parse::<u32>().is_ok_and(|n| n >= 2);
+    stem == base || stem.strip_prefix(base).and_then(|r| r.strip_prefix(' '))
+        .is_some_and(|r| number(r) || r.strip_prefix('(').and_then(|r| r.strip_suffix(')')).is_some_and(number))
 }
 
-/// `stem` without the ` 2` a clash gave it.
+/// `base` numbered for the `n`th clash (`n` ≥ 2).
+pub(super) fn numbered(base: &str, n: u32) -> String { format!("{base} ({n})") }
+
+/// `stem` without the ` (2)` (or older ` 2`) a clash gave it.
 pub(super) fn unnumbered(stem: &str) -> &str {
     match stem.rsplit_once(' ') {
         Some((head, n)) if !head.is_empty() && name_fits(stem, head) && !n.is_empty() => head,
@@ -82,40 +88,147 @@ pub fn resolve(from: &str, href: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+/// A plain link to a file beside the document (`[报告](附件/报告.pdf)`,
+/// `[周报](../工作/周报.md)`): not a place on the page, a web address or a `[[wiki]]` link.
+pub fn file_link(url: &str) -> bool {
+    !url.starts_with(['#', '?']) && !url.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("www.")) && crate::paste::relative_link(url)
+}
+
+/// `href`, written in a file in folder `from`, as a path from the library's
+/// top (`%20` and friends decoded, `#…` dropped); it starts with `..` when it
+/// leaves the library. `None`: not a file link, or the folder itself.
+pub fn link_path(from: &str, href: &str) -> Option<String> {
+    if !file_link(href) { return None; }
+    let path = crate::markdown::percent_decode(href.split(['#', '?']).next().unwrap_or(""));
+    let mut parts: Vec<&str> = from.split('/').filter(|s| !s.is_empty()).collect();
+    for p in path.split('/') {
+        match p {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|l| *l != "..") => { parts.pop(); }
+            p => parts.push(p),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// `href` from a file that was in folder `from` and is now in `to`, its
+/// target moved as `moved` says (a path from the library's top to where it
+/// went). `None`: written the same as before.
+pub(super) fn rebase_link(from: &str, to: &str, href: &str, moved: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let path = link_path(from, href)?;
+    let target = moved(&path).unwrap_or(path);
+    let at = href.find(['#', '?']).unwrap_or(href.len());
+    let mut new = relative(to, &target);
+    if new.is_empty() { return None; }
+    // Written the way it was: `./` kept, escaped when it was.
+    if href.starts_with("./") && !new.starts_with("../") { new.insert_str(0, "./"); }
+    if href[..at].contains('%') { new = new.replace('%', "%25").replace(' ', "%20").replace('(', "%28").replace(')', "%29"); }
+    new.push_str(&href[at..]);
+    (new != href).then_some(new)
+}
+
 /// What a scan found: the folders and documents, relative to the library.
 #[derive(Default)]
 pub(super) struct Scan {
+    /// Folders with something listed in them (at any depth), after their contents.
     pub dirs: Vec<String>,
     pub docs: Vec<String>,
     /// iCloud placeholders (`.<name>.icloud`), by the path the file will have.
     pub pending: Vec<String>,
     /// A folder could not be read: what is missing may just be unreadable.
     pub partial: bool,
+    /// Folders gone into that hold nothing listed, though something is in them: not shown unless the user made them.
+    pub empty: Vec<String>,
+    /// Folders not gone into (`shown::skips_dir`, `.gitignore`): what is in them is not looked at.
+    pub skipped: Vec<String>,
+    /// Library files left out: ignored, or not ours inside (`shown::ours`).
+    pub left: Vec<String>,
+    /// Of `empty`, the folders with pictures (`shown::PICTURES`) in them, at any depth, and those
+    /// directly in each (files relative to the library): a folder of pictures shows unless every
+    /// picture in it is a document's (`Store::list_with`).
+    pub pictured: Vec<(String, Vec<String>)>,
 }
 
-/// Walk the library: its files (`DocKind::of_name`) and the folders holding them;
-/// names starting with `.` (`.quiet`, `.assets`, `.git` …) are not the user's notes.
-pub(super) fn scan(root: &Path) -> Scan {
-    fn walk(root: &Path, rel: &str, out: &mut Scan) {
-        let Ok(rd) = crate::vfs::read_dir(if rel.is_empty() { root.to_path_buf() } else { root.join(rel) }) else { out.partial = true; return };
+impl Scan {
+    /// Whether an entry with `key` (a folder's ends in `/`) is still there on disk
+    /// but not shown: in a folder not gone into, an empty folder, a file left out.
+    pub fn hider(&self) -> impl Fn(&str) -> bool + '_ {
+        let skipped: HashSet<&str> = self.skipped.iter().map(String::as_str).collect();
+        let empty: HashSet<&str> = self.empty.iter().map(String::as_str).collect();
+        let left: HashSet<&str> = self.left.iter().map(String::as_str).collect();
+        move |key: &str| {
+            let rel = key.trim_end_matches('/');
+            let mut up = rel;
+            while let Some((dir, _)) = up.rsplit_once('/') { if skipped.contains(dir) { return true } up = dir; }
+            if key.ends_with('/') { skipped.contains(rel) || empty.contains(rel) } else { left.contains(rel) }
+        }
+    }
+}
+
+/// Walk the library: its files (`DocKind::of_name`, and `ours` for what is inside
+/// one) and the folders holding them, not going into those `shown` skips; names
+/// starting with `.` (`.quiet`, `.assets`, `.git` …) are not the user's notes.
+/// `ours` is asked about a `.xml` and a `.sqlite` by path relative to the library
+/// and on disk; a caller that keeps no memory of it answers `shown::ours`.
+pub(super) fn scan(root: &Path, ours: &mut dyn FnMut(&str, &Path, DocKind, bool) -> bool) -> Scan {
+    scan_observing(root, ours, &mut |_| {})
+}
+
+/// Observe each input before reading it, so a change during the walk invalidates the next poll.
+pub(super) fn scan_observing(root: &Path, ours: &mut dyn FnMut(&str, &Path, DocKind, bool) -> bool, observe: &mut impl FnMut(&Path)) -> Scan {
+    /// Whether something under `rel` is listed, and whether a picture is under it.
+    fn walk(root: &Path, rel: &str, rules: &mut Vec<crate::shown::Ignore>, ours: &mut dyn FnMut(&str, &Path, DocKind, bool) -> bool, out: &mut Scan, observe: &mut impl FnMut(&Path)) -> (bool, bool) {
+        let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
+        observe(&dir);
+        let Ok(rd) = crate::vfs::read_dir(&dir) else { out.partial = true; return (false, false) };
+        let mut entries = vec![];
         for e in rd {
             let Ok(e) = e else { out.partial = true; continue };
             let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
+            let Ok(kind) = e.file_type() else { out.partial = true; continue };
+            entries.push((name, kind));
+        }
+        let names: Vec<String> = entries.iter().map(|(n, _)| n.clone()).collect();
+        let git = entries.iter().any(|(n, k)| n == ".git" && k.fs_is_dir());
+        let ignore = entries.iter().any(|(n, k)| n == ".gitignore" && k.fs_is_file());
+        if git { observe(&dir.join(".git/info/exclude")); }
+        if ignore { observe(&dir.join(".gitignore")); }
+        let pushed = crate::shown::Ignore::read(&dir, rel, git, ignore);
+        let n_rules = pushed.len();
+        rules.extend(pushed);
+        let (mut shows, mut pictured, mut pics) = (false, false, vec![]);
+        for (name, kind) in entries {
             if let Some(real) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".icloud")) {
-                if crate::store::DocKind::of_name(real).is_some() { out.pending.push(join_rel(rel, real)); }
+                // Not downloaded: taken by its name, as reading it would download it.
+                let child = join_rel(rel, real);
+                if crate::store::DocKind::of_name(real).is_some() && !crate::shown::ignored(rules, &child, false) { out.pending.push(child); shows = true; }
                 continue;
             }
             if name.starts_with('.') { continue; }
-            let Ok(kind) = e.file_type() else { continue };
             // Symbolic links are not followed: a link to a parent would never end.
-            let dir = kind.fs_is_dir();
             let child = join_rel(rel, &name);
-            if dir { out.dirs.push(child.clone()); walk(root, &child, out); }
-            else if kind.fs_is_file() && crate::store::DocKind::of_name(&name).is_some() && !stem_of(&name).is_empty() { out.docs.push(child); }
+            if kind.fs_is_dir() {
+                if crate::shown::skips_dir(&name, base_name(rel), &names) || crate::shown::ignored(rules, &child, true) { out.skipped.push(child); continue; }
+                match walk(root, &child, rules, ours, out, observe) {
+                    (true, _) => { out.dirs.push(child); shows = true; }
+                    (false, p) => { pictured |= p; out.empty.push(child); }
+                }
+            } else if kind.fs_is_file() && let Some((k, md)) = crate::store::DocKind::of_name(&name) && !stem_of(&name).is_empty() {
+                if crate::shown::ignored(rules, &child, false) || !ours(&child, &dir.join(&name), k, md) { out.left.push(child); }
+                else { out.docs.push(child); shows = true; }
+            } else if kind.fs_is_file() && crate::shown::is_picture(&name) && !crate::shown::ignored(rules, &child, false) { pics.push(child); }
         }
+        rules.truncate(rules.len() - n_rules);
+        pictured |= !pics.is_empty();
+        // a folder with documents shows anyway: its pictures are not looked at again
+        if !shows && pictured && !rel.is_empty() { out.pictured.push((rel.to_string(), pics)); }
+        // Nothing in it at all (a `.DS_Store` aside): a folder just made in the Finder, or emptied
+        // there, shows as the Finder shows it (#493). One holding only files that are not notes
+        // (a code checkout's `src`) stays out.
+        (shows || (!rel.is_empty() && names.iter().all(|n| n.starts_with('.') && !n.ends_with(".icloud"))), pictured)
     }
     let mut out = Scan::default();
-    walk(root, "", &mut out);
+    walk(root, "", &mut vec![], ours, &mut out, observe);
     out
 }
 
@@ -196,6 +309,9 @@ mod tests {
     #[test]
     fn numbered_names() {
         assert!(name_fits("周报", "周报") && name_fits("周报 2", "周报") && name_fits("周报 12", "周报"));
+        assert!(name_fits("周报 (2)", "周报") && name_fits("周报 (12)", "周报"));
+        assert!(!name_fits("周报 (1)", "周报") && !name_fits("周报 (02)", "周报") && !name_fits("周报 (2", "周报") && !name_fits("周报 2)", "周报") && !name_fits("周报(2)", "周报"));
+        assert_eq!((unnumbered("周报 (2)"), unnumbered("周报 2"), unnumbered("周报 (x)"), unnumbered("(2)")), ("周报", "周报", "周报 (x)", "(2)"));
         assert!(!name_fits("周报 1", "周报") && !name_fits("周报 02", "周报") && !name_fits("周报2", "周报") && !name_fits("周", "周报"));
         assert_eq!(unnumbered("周报 3"), "周报");
         assert_eq!(unnumbered("周报"), "周报");

@@ -1,4 +1,4 @@
-// Daily statistics for Quiet.md, written to the D1 database `quiet-md-stats`.
+// Daily statistics for Quiet, written to the D1 database `quiet-md-stats`.
 // It never sits in front of a download: a cron trigger reads what Cloudflare and
 // GitHub already count and stores daily aggregates (no IPs) in the `metrics` table.
 //
@@ -15,6 +15,26 @@
 //     github.downloads_total release asset counters at collection time  {platform, version, asset}
 //     github.downloads       their increase since the previous snapshot  {platform, version}
 //     github.stars, github.forks, github.watchers, github.open_issues (issues and PRs)  {}
+//   cli         what `quiet` (the command line tool) reports to POST telemetry.quiet.md/v1/cli,
+//               kept per day and random install id in cli_reports, summed here
+//     cli.users              installs that ran quiet that day  {os}
+//     cli.new                installs whose first reported day it is  {}
+//     cli.runs               commands run  {os}
+//     cli.errors             commands that failed  {}
+//     cli.commands           runs per command name  {command}
+//     cli.versions           installs per quiet version  {version}
+//     cli.wau, cli.mau       installs that ran quiet in the 7 / 30 days ending that day  {}
+//   app         what the Quiet app reports to POST telemetry.quiet.md/v1/app (src/usage.rs),
+//               kept per day and random install id in app_reports, summed here
+//     app.users              installs opened that day (daily active)  {os}
+//     app.new                installs whose first reported day it is  {}
+//     app.opens              times opened (launched or brought to the front, at most once per half hour)  {os}
+//     app.versions           installs per app version  {version}
+//     app.wau, app.mau       installs opened in the 7 / 30 days ending that day  {}
+//                            (monthly active by install id; 0.2.0 and later, 匿名使用统计 on)
+//     app.retained           of the installs new that day, those opened again 1, 7 or 30
+//                            days later, filed under the day they were new; after 0 is the
+//                            new installs themselves (app.new, recounted with the returns)  {after}
 //
 // channel: "update" is the in-app updater (curl fetching a versioned v<x.y.z>/ package,
 // the URL its manifest names); "cdn" is everything else on download.quiet.md, i.e. the
@@ -23,30 +43,141 @@
 
 const HOST = 'download.quiet.md', SITE = 'quiet.md';
 const CRAWLER = /bot|crawl|spider|slurp|curl|wget|python|go-http|java\/|headless|preview|monitor|scan/i;
-const PLATFORMS = { 'macos-arm64.zip': 'macos-arm64', 'windows-x64-setup.exe': 'windows-x64', 'macos-x86_64.zip': 'macos-x86_64', 'x86_64.AppImage': 'linux-x86_64' };
+const PLATFORMS = { 'macos-arm64.dmg': 'macos-arm64', 'macos-arm64.zip': 'macos-arm64', 'windows-x64-setup.exe': 'windows-x64', 'macos-x86_64.dmg': 'macos-x86_64', 'macos-x86_64.zip': 'macos-x86_64', 'x86_64.AppImage': 'linux-x86_64' };
 const PAGE = 5000; // Bound each analytics response; split full windows below.
 
 export default {
   async scheduled(_event, env, ctx) {
     ctx.waitUntil(collect(env));
   },
+  // What it serves: the daily usage counts of `quiet` (crates/cli/src/usage.rs)
+  // and of the app (src/usage.rs).
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    const kind = { '/v1/cli': 'cli', '/v1/app': 'app' }[url.pathname];
+    if (!kind) return new Response('Not found', { status: 404 });
+    if (req.method !== 'POST') return new Response('POST only', { status: 405 });
+    const text = await req.text();
+    if (text.length > 32768) return new Response('Too large', { status: 413 });
+    let body;
+    try { body = JSON.parse(text); } catch { return new Response('Not JSON', { status: 400 }); }
+    const rows = kind === 'cli' ? cliRows(body, new Date()) : appRows(body, new Date());
+    if (!rows) return new Response('Bad report', { status: 400 });
+    const at = new Date().toISOString();
+    const upsert = kind === 'cli'
+      ? env.DB.prepare(`INSERT INTO cli_reports (day, install, version, os, arch, runs, errors, commands, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (day, install) DO UPDATE SET version = excluded.version, os = excluded.os, arch = excluded.arch, runs = excluded.runs, errors = excluded.errors, commands = excluded.commands, received_at = excluded.received_at`)
+      : env.DB.prepare(`INSERT INTO app_reports (day, install, version, os, arch, opens, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (day, install) DO UPDATE SET version = excluded.version, os = excluded.os, arch = excluded.arch, opens = MAX(opens, excluded.opens), received_at = excluded.received_at`);
+    const bind = kind === 'cli'
+      ? (r) => upsert.bind(r.day, body.id, body.version, body.os, body.arch, r.runs, r.errors, r.commands, at)
+      // The app sends its day so far and later the rest (src/usage.rs): the larger count
+      // stands, so a repeat or a late, smaller report never lowers it. received_at keeps
+      // only the date, as a same-day report's time would say when the app was used.
+      : (r) => upsert.bind(r.day, body.id, body.version, body.os, body.arch, r.opens, at.slice(0, 10));
+    if (rows.length) await env.DB.batch(rows.map(bind));
+    return new Response(null, { status: 204 });
+  },
 };
 
-export async function collect(env, now = new Date()) {
+const CLI_OS = new Set(['macos', 'windows', 'linux', 'freebsd']);
+const count = (n, max = 1e6) => Number.isInteger(n) && n >= 0 && n <= max;
+
+/// A report's days, checked; null when anything in it is off. Days run from 40 days
+/// back to tomorrow (a client's clock may be ahead).
+export function cliRows(b, now) {
+  if (!b || b.v !== 1 || typeof b.id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(b.id)) return null;
+  if (typeof b.version !== 'string' || !/^\d+\.\d+\.\d+[\w.+-]{0,24}$/.test(b.version)) return null;
+  if (!CLI_OS.has(b.os) || typeof b.arch !== 'string' || !/^[a-z0-9_]{1,16}$/.test(b.arch)) return null;
+  if (!Array.isArray(b.days) || b.days.length > 40) return null;
+  const from = dayOf(new Date(now.getTime() - 40 * 86400e3)), to = dayOf(new Date(now.getTime() + 86400e3));
+  const out = [];
+  for (const d of b.days) {
+    if (!d || typeof d.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(d.day) || d.day < from || d.day > to) return null;
+    if (!count(d.runs) || !count(d.errors) || d.errors > d.runs || !d.commands || typeof d.commands !== 'object') return null;
+    const cmds = Object.entries(d.commands);
+    if (cmds.length > 64 || cmds.some(([k, n]) => !/^[a-z]{1,16}( [a-z]{1,16})?$/.test(k) || !count(n))) return null;
+    out.push({ day: d.day, runs: d.runs, errors: d.errors, commands: key(d.commands) });
+  }
+  return out;
+}
+
+/// The shared head of a report (id, version, os, arch, days in range); the days' own
+/// fields are `day`'s to check. Null when anything in it is off.
+function reportDays(b, now, day) {
+  if (!b || b.v !== 1 || typeof b.id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(b.id)) return null;
+  if (typeof b.version !== 'string' || !/^\d+\.\d+\.\d+[\w.+-]{0,24}$/.test(b.version)) return null;
+  if (!CLI_OS.has(b.os) || typeof b.arch !== 'string' || !/^[a-z0-9_]{1,16}$/.test(b.arch)) return null;
+  if (!Array.isArray(b.days) || b.days.length > 40) return null;
+  const from = dayOf(new Date(now.getTime() - 40 * 86400e3)), to = dayOf(new Date(now.getTime() + 86400e3));
+  const out = [];
+  for (const d of b.days) {
+    if (!d || typeof d.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(d.day) || d.day < from || d.day > to) return null;
+    const r = day(d);
+    if (!r) return null;
+    out.push({ day: d.day, ...r });
+  }
+  return out;
+}
+
+/// An app report's days, checked; null when anything in it is off.
+export function appRows(b, now) {
+  return reportDays(b, now, (d) => count(d.opens, 100000) && d.opens > 0 ? { opens: d.opens } : null);
+}
+
+export async function collect(env, now = new Date(), { github: withGithub = true } = {}) {
   const yesterday = dayOf(new Date(now.getTime() - 86400e3));
   // Cloudflare: every day since the last good run, oldest first, at most MAX_DAYS per run
-  // (the analytics only reach 30 days back; a gap older than that is lost).
+  // (the analytics only reach 30 days back; a gap older than that is lost). The last
+  // REFRESH_DAYS days are always collected again: at 00:30 UTC Cloudflare may not have all
+  // of yesterday yet (2026-12-02 came in at a fifth of its traffic), and a day's rows are
+  // replaced whole, so the next run fills in what arrived late.
   const oldest = dayOf(new Date(now.getTime() - 30 * 86400e3));
+  const refresh = dayOf(new Date(now.getTime() - Number(env.REFRESH_DAYS || 2) * 86400e3));
   for (const [source, f] of [['cloudflare', cloudflare], ['site', site]]) {
     const last = await env.DB.prepare('SELECT max(day) AS d FROM runs WHERE source = ? AND error IS NULL').bind(source).first('d');
     let day = last ? next(last) : oldest;
+    if (day > refresh) day = refresh;
     if (day < oldest) day = oldest;
     for (let n = 0; day <= yesterday && n < Number(env.MAX_DAYS || 3); day = next(day), n++) {
       await run(env, source, day, () => f(env, day));
     }
   }
   // GitHub: one snapshot per day, filed under yesterday (the run is just after midnight UTC).
-  await run(env, 'github', yesterday, () => github(env, yesterday));
+  // A catch-up run later in the day passes github: false, or it would file today's counters as yesterday's.
+  if (withGithub) await run(env, 'github', yesterday, () => github(env, yesterday));
+  // quiet's reports arrive when its user next runs it, often days later: the last week again.
+  const cohorts = new Set();
+  for (let day = dayOf(new Date(now.getTime() - 7 * 86400e3)); day <= yesterday; day = next(day)) {
+    await run(env, 'cli', day, () => cli(env, day));
+    await run(env, 'app', day, () => app(env, day));
+    for (const n of [0, ...AFTER]) cohorts.add(back(day, n));
+  }
+  // Retention: the days whose installs or returns those reports could have changed.
+  for (const day of [...cohorts].sort()) await run(env, 'retention', day, () => retention(env, day, yesterday));
+}
+
+/// Days after an install's first that its retention is read at.
+const AFTER = [1, 7, 30];
+
+/// Of the installs whose first report is `day`, how many reported again 1, 7 and 30
+/// days later, for the returns up to `upto` (later ones are not in yet); `after: 0` is
+/// the installs themselves, counted with the returns so a rate's two halves agree.
+/// A day with no new installs has no rows.
+async function retention(env, day, upto) {
+  const after = [0, ...AFTER.filter((n) => back(day, -n) <= upto)];
+  // New that day: reported that day and never before (both by index, not a scan of the table).
+  const fresh = 'SELECT a.install FROM app_reports a WHERE a.day = ? AND NOT EXISTS (SELECT 1 FROM app_reports b WHERE b.install = a.install AND b.day < ?)';
+  const res = (await env.DB.batch(after.map((n) => env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM app_reports WHERE day = date(?, '+${n} day') AND install IN (${fresh})`).bind(day, day, day)))).map((r) => r.results[0]?.n || 0);
+  return replace(env, day, 'retention', res[0] ? after.map((n, i) => ['app.retained', key({ after: n }), res[i]]) : []);
+}
+
+/// Distinct installs in the 7 and 30 days ending `day`: weekly and monthly active.
+/// Reports arrive days late, so the cron recomputes the last week of these too.
+function rolling(env, table, day) {
+  const q = (n) => env.DB.prepare(`SELECT COUNT(DISTINCT install) AS n FROM ${table} WHERE day > date(?, '-${n} day') AND day <= ?`).bind(day, day);
+  return [q(7), q(30)];
 }
 
 async function run(env, source, day, f) {
@@ -62,12 +193,13 @@ async function run(env, source, day, f) {
 // ---- Cloudflare ----
 
 /// What a request to download.quiet.md is: a manifest, a package, or noise (null).
+/// A re-upload goes to v<x.y.z>-r<n>/ (published packages are cached as immutable), counted as x.y.z.
 export function classify(path, userAgent) {
   let m = path.match(/^\/latest\/update-(.+)\.json$/);
   if (m) return { kind: 'check', platform: m[1] };
-  m = path.match(/^\/latest\/quiet-md-(macos-arm64\.zip|macos-x86_64\.zip|windows-x64-setup\.exe|x86_64\.AppImage)$/);
+  m = path.match(/^\/latest\/quiet-md-(macos-arm64\.(?:dmg|zip)|macos-x86_64\.(?:dmg|zip)|windows-x64-setup\.exe|x86_64\.AppImage)$/);
   if (m) return { kind: 'download', platform: PLATFORMS[m[1]], version: 'latest', channel: 'cdn' };
-  m = path.match(/^\/v(\d+\.\d+\.\d+)\/quiet-md-(\d+\.\d+\.\d+)-(macos-arm64\.zip|macos-x86_64\.zip|windows-x64-setup\.exe|x86_64\.AppImage)$/);
+  m = path.match(/^\/v(\d+\.\d+\.\d+)(?:-r\d+)?\/quiet-md-(\d+\.\d+\.\d+)-(macos-arm64\.(?:dmg|zip)|macos-x86_64\.(?:dmg|zip)|windows-x64-setup\.exe|x86_64\.AppImage)$/);
   if (m && m[1] === m[2]) return { kind: 'download', platform: PLATFORMS[m[3]], version: m[1], channel: /^curl\//.test(userAgent || '') ? 'update' : 'cdn' };
   return null;
 }
@@ -216,4 +348,5 @@ export function key(o) {
 }
 
 function dayOf(d) { return d.toISOString().slice(0, 10); }
+function back(day, n) { return dayOf(new Date(new Date(`${day}T00:00:00Z`).getTime() - n * 86400e3)); }
 function next(day) { return dayOf(new Date(new Date(`${day}T00:00:00Z`).getTime() + 86400e3)); }

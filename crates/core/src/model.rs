@@ -49,6 +49,9 @@ pub struct Marks {
     /// Inline object (equation, button, mention, ...). Each object is one
     /// U+FFFC in the text.
     pub inline: Option<Inline>,
+    /// 评论: the ids of the threads (`Document::comments`) this text is the
+    /// anchor of, sorted, no repeats (`<span comment-ids>`).
+    pub comments: Vec<String>,
 }
 
 /// An inline object. `xml` is its element exactly as read or as
@@ -69,6 +72,9 @@ pub enum InlineKind {
     Button(InlineButton),
     Reminder(InlineReminder),
     DocLink(InlineDocLink),
+    /// `<footnote-ref id="1"/>`: a Markdown footnote reference `[^1]`, drawn
+    /// as a superscript that jumps to its `[^1]: …` line.
+    Footnote(String),
     /// Kept verbatim and shown as its text (`<cite type="user">`, ...).
     Other { tag: String },
 }
@@ -120,6 +126,13 @@ impl Inline {
     pub fn doc_link(&self) -> Option<&InlineDocLink> {
         match &self.kind {
             InlineKind::DocLink(l) => Some(l),
+            _ => None,
+        }
+    }
+
+    pub fn footnote(&self) -> Option<&str> {
+        match &self.kind {
+            InlineKind::Footnote(id) => Some(id),
             _ => None,
         }
     }
@@ -383,6 +396,7 @@ fn typing_marks(m: &Marks) -> Marks {
         link: None,
         code: false,
         inline: None,
+        comments: vec![],
         ..m.clone()
     }
 }
@@ -393,6 +407,7 @@ pub enum Align {
     Left,
     Center,
     Right,
+    Justify,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -431,9 +446,14 @@ pub struct Table {
     pub header_rows: usize,
     /// The first column is a header column (标题列).
     pub header_col: bool,
+    /// 表注: one free-text line above the table, never numbered.
+    pub caption: Option<String>,
     /// A full rows × columns grid; slots hidden under a merged cell hold
     /// [`TableCell::covered`] (DocxXML simply omits them).
     pub rows: Vec<Vec<TableCell>>,
+    /// Columns set not to wrap (自动换行 off): their text keeps to one line, cut with an ellipsis.
+    /// Empty when every column wraps, else one per column (`repair` keeps it so).
+    pub nowrap: Vec<bool>,
 }
 
 impl Table {
@@ -442,6 +462,43 @@ impl Table {
 
     pub fn ncols(&self) -> usize {
         self.col_widths.len()
+    }
+
+    /// Column `c` keeps its text to one line.
+    pub fn nowrap(&self, c: usize) -> bool {
+        self.nowrap.get(c) == Some(&true)
+    }
+
+    /// Sets 自动换行 for columns `cols`.
+    pub fn set_nowrap(&mut self, cols: impl IntoIterator<Item = usize>, nowrap: bool) {
+        self.nowrap.resize(self.ncols(), false);
+        for c in cols { if let Some(x) = self.nowrap.get_mut(c) { *x = nowrap; } }
+        self.tidy_nowrap();
+    }
+
+    fn tidy_nowrap(&mut self) {
+        if self.nowrap.contains(&true) { self.nowrap.resize(self.ncols(), false) } else { self.nowrap.clear() }
+    }
+
+    /// A table nobody has sized: every column still at `DEFAULT_WIDTH`. It fills the text column
+    /// it sits in (as Feishu's do), following the page width; sizing a column fixes the others at
+    /// the widths they were drawn with (`Core::table_set_width`).
+    pub fn fits(&self) -> bool {
+        !self.col_widths.is_empty() && self.col_widths.iter().all(|w| *w == Self::DEFAULT_WIDTH)
+    }
+
+    /// The widths the table is drawn with in a text column `avail` wide: a fitting table's columns
+    /// share it equally in whole points (the last one takes what is left), never narrower than
+    /// `DEFAULT_WIDTH`, where they scroll as before; any other table's are its own.
+    pub fn widths_in(&self, avail: f32) -> Vec<f32> {
+        let n = self.col_widths.len();
+        if !self.fits() || avail.floor() <= n as f32 * Self::DEFAULT_WIDTH {
+            return self.col_widths.clone();
+        }
+        let each = (avail / n as f32).floor();
+        let mut w = vec![each; n];
+        w[n - 1] = avail.floor() - each * (n - 1) as f32;
+        w
     }
 
     /// The visible cell whose span covers slot `(r, c)`.
@@ -506,6 +563,7 @@ impl Table {
             }
         }
         self.header_rows = self.header_rows.min(nrows);
+        self.tidy_nowrap();
     }
 
     /// Visible cells as `(top, left, rowspan, colspan, cell)`.
@@ -563,6 +621,7 @@ impl Table {
         });
         let cells = cells.collect();
         self.col_widths.insert(at, Self::DEFAULT_WIDTH);
+        if !self.nowrap.is_empty() { self.nowrap.insert(at.min(self.nowrap.len()), false); }
         self.put_cells(nrows, cells);
     }
 
@@ -596,6 +655,7 @@ impl Table {
         });
         let cells = cells.collect();
         self.col_widths.drain(a..b);
+        if !self.nowrap.is_empty() { self.nowrap.drain(a.min(self.nowrap.len())..b.min(self.nowrap.len())); }
         self.put_cells(nrows, cells);
     }
 
@@ -611,6 +671,7 @@ impl Table {
     pub fn move_cols(&mut self, range: std::ops::Range<usize>, to: usize) {
         let order = reordered(self.col_widths.len(), range, to);
         self.col_widths = order.iter().map(|&i| self.col_widths[i]).collect();
+        if !self.nowrap.is_empty() { self.nowrap.resize(order.len(), false); self.nowrap = order.iter().map(|&i| self.nowrap[i]).collect(); }
         for row in &mut self.rows {
             *row = permute(std::mem::take(row), &order);
         }
@@ -727,13 +788,21 @@ pub enum BlockKind {
     Bullet,
     Ordered { seq: Option<u32> },
     Todo { done: bool },
-    Code { lang: String, caption: Option<String>, wrap: bool },
+    /// `show_code`: a Mermaid block shows its source instead of the diagram
+    /// (`view="code"`; the diagram is the default, see src/mermaid.rs).
+    /// `raw`: an HTML block of a Markdown file (`<div>`, `<details>`, a JSX `<Note>`,
+    /// MDX's `import` / `export` lines), its source shown here and written back as it
+    /// is, without a fence (DocxXML `md-raw="true"`).
+    Code { lang: String, caption: Option<String>, wrap: bool, show_code: bool, raw: bool },
     Quote,
     Callout {
         emoji: String,
         bg: Option<ColorName>,
         border: Option<ColorName>,
         text_color: Option<ColorName>,
+        /// Read from Markdown's `> [!tip]+ 标题`: the type as written and its folding sign
+        /// (`tip+`), written back so; DocxXML `md-type`. The title is the first paragraph, bold.
+        md: Option<String>,
     },
     Divider,
     Image {
@@ -892,6 +961,9 @@ pub struct Block {
     /// Collapsed (`folded="true"`): hides children, and for a heading its
     /// section too.
     pub folded: bool,
+    /// 评论 on the whole block, for blocks without text a comment could mark
+    /// (an image, a code block, a board …): thread ids, sorted (`comment-ids`).
+    pub comments: Vec<String>,
 }
 
 impl Block {
@@ -904,6 +976,7 @@ impl Block {
             bg: None,
             children: vec![],
             folded: false,
+            comments: vec![],
         }
     }
 
@@ -946,6 +1019,13 @@ pub struct Document {
     pub icon: Option<String>,
     pub cover: Option<Cover>,
     pub blocks: Vec<Block>,
+    /// 属性: the front matter's YAML, its lines between the `---`s (`props`).
+    /// None: the page has no say — a Markdown file keeps what it has on disk;
+    /// `Some("")`: none.
+    pub props: Option<String>,
+    /// 评论: the discussion threads, oldest first (`comments.rs`). Their anchors
+    /// are in the text (`Marks::comments`, `Block::comments`).
+    pub comments: Vec<crate::comments::Thread>,
 }
 
 /// 封面: a local image plus `offset_ratio_x/y` (0 = centred).
@@ -963,6 +1043,8 @@ impl Default for Document {
             icon: None,
             cover: None,
             blocks: vec![Block::text("")],
+            props: None,
+            comments: vec![],
         }
     }
 }
@@ -1008,6 +1090,26 @@ impl Document {
     }
 
     /// Plain text of the whole document (for search and snippets).
+    /// Its tags: its 属性's `tags`, then the `#标签` in its text (code and
+    /// links aside), each once (`props::tags`, `props::body_tags`).
+    pub fn tags(&self) -> Vec<String> {
+        let mut out = self.props.as_deref().map(crate::props::tags).unwrap_or_default();
+        fn walk(blocks: &[Block], out: &mut Vec<String>) {
+            for b in blocks {
+                if !matches!(b.kind, BlockKind::Code { .. }) && b.text.text.contains('#') {
+                    for (r, m) in b.text.spans() { if !m.code && m.link.is_none() { crate::props::body_tags(&b.text.text[r], out) } }
+                }
+                walk(&b.children, out);
+                if let BlockKind::Table(t) = &b.kind { for c in t.rows.iter().flatten() { walk(&c.blocks, out) } }
+            }
+        }
+        walk(&self.blocks, &mut out);
+        out
+    }
+
+    /// The other names `[[…]]` finds it by (`props::aliases`).
+    pub fn aliases(&self) -> Vec<String> { self.props.as_deref().map(crate::props::aliases).unwrap_or_default() }
+
     pub fn plain_text(&self) -> String {
         let mut out = String::new();
         fn walk(blocks: &[Block], out: &mut String) {
@@ -1041,6 +1143,20 @@ impl Document {
         out
     }
 
+    /// `for_each_block`, able to change them.
+    pub fn for_each_block_mut(&mut self, mut f: impl FnMut(&mut Block)) {
+        fn walk(blocks: &mut [Block], f: &mut dyn FnMut(&mut Block)) {
+            for b in blocks {
+                f(b);
+                walk(&mut b.children, f);
+                if let BlockKind::Table(t) = &mut b.kind {
+                    t.rows.iter_mut().flatten().for_each(|cell| walk(&mut cell.blocks, f));
+                }
+            }
+        }
+        walk(&mut self.blocks, &mut f);
+    }
+
     /// Visit every block in document order, including table cells.
     pub fn for_each_block(&self, mut f: impl FnMut(&Block)) {
         fn walk(blocks: &[Block], f: &mut dyn FnMut(&Block)) {
@@ -1057,6 +1173,37 @@ impl Document {
             }
         }
         walk(&self.blocks, &mut f);
+    }
+
+    /// Every link (`[text](url)`), in order, tables' cells included.
+    pub fn links(&self) -> Vec<String> {
+        let mut out = vec![];
+        self.for_each_block(|b| out.extend(b.text.runs.iter().filter_map(|r| r.marks.link.clone())));
+        out
+    }
+
+    /// Change links: `f` gives the new URL of one it changes. Whether any changed.
+    pub fn map_links(&mut self, f: &mut dyn FnMut(&str) -> Option<String>) -> bool {
+        fn walk(blocks: &mut [Block], f: &mut dyn FnMut(&str) -> Option<String>, changed: &mut bool) {
+            for b in blocks {
+                if b.text.runs.iter().any(|r| r.marks.link.is_some()) {
+                    let mut out = RichText::default();
+                    for (r, m) in b.text.spans() {
+                        let mut m = m.clone();
+                        if let Some(new) = m.link.as_deref().and_then(&mut *f) { m.link = Some(new); *changed = true; }
+                        out.push(&b.text.text[r], m);
+                    }
+                    b.text = out;
+                }
+                walk(&mut b.children, f, changed);
+                if let BlockKind::Table(t) = &mut b.kind {
+                    for row in &mut t.rows { for cell in row { walk(&mut cell.blocks, f, changed); } }
+                }
+            }
+        }
+        let mut changed = false;
+        walk(&mut self.blocks, f, &mut changed);
+        changed
     }
 
     /// The 日期提醒 in the document.
@@ -1088,6 +1235,34 @@ impl Document {
             }
         });
         out
+    }
+
+    /// Each source a page keeps a file by (images, attachments as blocks and
+    /// inline, the cover) handed to `f`, which gives the one to keep instead or
+    /// None to leave it. An inline file's element keeps its other attributes.
+    pub fn map_sources(&mut self, mut f: impl FnMut(&str) -> Option<String>) {
+        fn walk(blocks: &mut [Block], f: &mut dyn FnMut(&str) -> Option<String>) {
+            for b in blocks {
+                match &mut b.kind {
+                    BlockKind::Image { src, .. } => if let Some(new) = f(src) { *src = new },
+                    BlockKind::File(file) if file.src_kind == "path" => if let Some(new) = f(&file.src) { file.src = new },
+                    BlockKind::Table(t) => for cell in t.rows.iter_mut().flatten() { walk(&mut cell.blocks, f) },
+                    _ => {}
+                }
+                for r in &mut b.text.runs {
+                    let Some(inline) = r.marks.inline.as_mut() else { continue };
+                    let InlineKind::File(file) = &mut inline.kind else { continue };
+                    if file.src_kind != "path" { continue }
+                    let Some(new) = f(&file.src) else { continue };
+                    let attr = |s: &str| format!("path=\"{}\"", crate::docxml::esc_attr(s));
+                    inline.xml = inline.xml.replacen(&attr(&file.src), &attr(&new), 1);
+                    file.src = new;
+                }
+                walk(&mut b.children, f);
+            }
+        }
+        if let Some(c) = self.cover.as_mut() && let Some(new) = f(&c.src) { c.src = new }
+        walk(&mut self.blocks, &mut f);
     }
 
     /// Sources of the images and attachments (blocks and inline files).
@@ -1132,11 +1307,42 @@ mod tests {
         assert!(t.marks_at(5).bold);
     }
 
+    #[test]
+    fn unsized_tables_fill_their_column() {
+        let mut t = grid(2, 3);
+        assert!(t.fits());
+        assert_eq!(t.widths_in(700.5), vec![233., 233., 234.]);
+        assert_eq!(t.widths_in(250.), vec![100.; 3], "narrower than the defaults: as before, scrolling");
+        assert_eq!(t.widths_in(0.), vec![100.; 3]);
+        t.col_widths[1] = 160.;
+        assert!(!t.fits());
+        assert_eq!(t.widths_in(700.), vec![100., 160., 100.], "a sized table keeps its widths");
+    }
+
+    /// 自动换行 follows its column through inserts, deletes and moves, and an all-wrapping table keeps none.
+    #[test]
+    fn nowrap_follows_its_column() {
+        let mut t = grid(2, 3);
+        t.set_nowrap([1], true);
+        assert_eq!(t.nowrap, vec![false, true, false]);
+        t.insert_col(0);
+        assert!(t.nowrap(2) && !t.nowrap(1));
+        t.move_cols(2..3, 0);
+        assert!(t.nowrap(0));
+        assert_eq!(t.nowrap.len(), 4);
+        t.delete_cols(0..1);
+        assert!(t.nowrap.is_empty(), "every column wraps: nothing kept");
+        t.set_nowrap(0..9, true);
+        assert_eq!(t.nowrap, vec![true; 3]);
+        t.set_nowrap(0..3, false);
+        assert!(t.nowrap.is_empty());
+    }
+
     fn grid(nr: usize, nc: usize) -> Table {
         let rows = (0..nr)
             .map(|r| (0..nc).map(|c| TableCell { blocks: vec![Block::text(&format!("{r}{c}"))], ..TableCell::empty() }).collect())
             .collect();
-        Table { col_widths: vec![100.; nc], header_rows: 0, header_col: false, rows }
+        Table { col_widths: vec![100.; nc], header_rows: 0, header_col: false, caption: None, rows, nowrap: vec![] }
     }
 
     fn text(t: &Table, r: usize, c: usize) -> String {

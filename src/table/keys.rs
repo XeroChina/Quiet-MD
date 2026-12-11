@@ -2,13 +2,28 @@
 //! tab-separated text (so cells go to and from Excel), and CSV in and out.
 
 use super::*;
+use std::ops::Range;
 
 pub(crate) fn key_down(v: &mut TableView, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<TableView>) {
     // text fields (a cell being edited, a popup's search box) take their own keys
     if !v.focus.is_focused(window) { return; }
     let m = &ev.keystroke.modifiers;
     let key = ev.keystroke.key.as_str();
-    let cmd = if cfg!(target_os = "macos") { m.platform } else { m.control };
+    let cmd = crate::shortcuts::secondary(m);
+    // typing in a note in 记录详情: the keys are the note's
+    if notes::typing(v, window, cx) { return; }
+    // A confirmation (删除记录 / 删除字段) or a popup is in front: the grid behind it takes no keys
+    // (Radix's modal content and DropdownMenu keep the keyboard); Esc shuts it, ⌘ keys pass.
+    if (v.notes.ask.is_some() || v.pages_ask.is_some()) && !cmd {
+        if key == "escape" { v.notes.ask = None; v.pages_ask = None; cx.notify(); }
+        cx.stop_propagation();
+        return;
+    }
+    if (v.popup.is_some() || v.dropdown.is_some()) && !cmd && key != "escape" {
+        if matches!(key, "up" | "down" | "left" | "right" | "tab" | "enter" | "space" | "backspace" | "delete" | "f2" | "home" | "end" | "pageup" | "pagedown") { cx.stop_propagation(); }
+        return;
+    }
+    if header_key(v, key, m.shift, window, cx) { cx.stop_propagation(); return; }
     let mut used = true;
     match key {
         "z" if cmd && m.shift => v.redo(cx),
@@ -17,7 +32,7 @@ pub(crate) fn key_down(v: &mut TableView, ev: &KeyDownEvent, window: &mut Window
         "f" if cmd => v.open_find(window, cx),
         "escape" if v.popup.is_some() || v.dropdown.is_some() => v.close_popup(window, cx),
         "escape" if v.find.is_some() => v.close_find(window, cx),
-        "escape" if v.expanded.is_some() => { v.expanded = None; cx.notify(); }
+        "escape" if v.expanded.is_some() => { notes::close(v, cx); v.expanded = None; cx.notify(); }
         "escape" if v.sel.is_some() || !v.rows_sel.is_empty() || !v.col_sel.is_empty() => { v.clear_selection(); cx.notify(); }
         "c" if cmd => copy(v, false, cx),
         "x" if cmd => { copy(v, false, cx); v.clear_cells(cx); }
@@ -35,13 +50,39 @@ pub(crate) fn key_down(v: &mut TableView, ev: &KeyDownEvent, window: &mut Window
             let check = { let st = v.state.read(cx); st.doc.base.table(v.table).and_then(|t| t.field(s.head.1)).is_some_and(|f| f.ty == FieldType::Checkbox) };
             if check { v.toggle_check(s.head, cx); } else { record::open(v, s.head.0, window, cx); }
         },
-        _ => match (&ev.keystroke.key_char, v.sel) {
-            // typing on a cell starts editing it, the key going in after what is there
-            (Some(ch), Some(s)) if !cmd && !m.control && !m.alt && !ch.chars().any(char::is_control) => v.begin_edit(s.head, Some(ch.as_str()), window, cx),
-            _ => used = false,
-        },
+        // typed text comes through the grid's input handler (below), so an input
+        // method composes from the first key and Windows' VK_PACKET text arrives too
+        _ => used = false,
     }
     if used { cx.stop_propagation(); }
+}
+
+/// While a cell is selected (not edited) the grid takes text input itself:
+/// typing starts editing the cell with what was typed in place of what is
+/// there, and an input method's first composition moves into the cell editor.
+impl EntityInputHandler for TableView {
+    fn text_for_range(&mut self, _: Range<usize>, _: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> { Some(String::new()) }
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> { Some(UTF16Selection { range: 0..0, reversed: false }) }
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> { None }
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+    fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.sel else { return };
+        // typing with a popup or a confirmation in front doesn't start editing the cell behind it
+        if self.popup.is_some() || self.dropdown.is_some() || self.notes.ask.is_some() || self.pages_ask.is_some() { return; }
+        if self.editing.is_some() || text.is_empty() || text.chars().any(char::is_control) { return; }
+        self.begin_edit(s.head, Some(text), window, cx);
+    }
+    fn replace_and_mark_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, new_sel: Option<Range<usize>>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.sel else { return };
+        if self.editing.is_some() || text.is_empty() { return; }
+        self.begin_edit(s.head, Some(""), window, cx);
+        if self.editing.is_some() { self.input.update(cx, |t, cx| t.replace_and_mark_text_in_range(None, text, new_sel, window, cx)); }
+    }
+    fn bounds_for_range(&mut self, _: Range<usize>, _: Bounds<Pixels>, _: &mut Window, cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        let (p, w, h) = self.cell_origin(self.sel?.head, cx)?;
+        Some(Bounds::new(p, size(px(w), px(h))))
+    }
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> { None }
 }
 
 fn select_all(v: &mut TableView, cx: &mut Context<TableView>) {
@@ -139,4 +180,47 @@ pub(crate) fn export_csv(v: &mut TableView, window: &mut Window, cx: &mut Contex
         // a BOM, so Excel reads the UTF-8 as such
         if let Some(path) = path { let _ = std::fs::write(path, format!("\u{feff}{text}")); }
     }).detach();
+}
+
+/// Keys on the headers, which are picked as cells are: ↑ from the first row picks the column's
+/// header; there ←/→ pick the next (⇧: as well), ↓ goes back to the first row, ⏎ / F2 edit the
+/// name. False: the key is the grid's as usual.
+fn header_key(v: &mut TableView, key: &str, shift: bool, window: &mut Window, cx: &mut Context<TableView>) -> bool {
+    let (ids, first) = {
+        let st = v.state.read(cx);
+        let Some(t) = st.doc.base.table(v.table) else { return false };
+        let Some(view) = t.view(v.view) else { return false };
+        let ids: Vec<FieldId> = t.visible_fields(view).iter().map(|f| f.id).collect();
+        let first = (0..v.result.records.len()).find(|p| v.row_of.get(*p).is_some_and(|r| *r != usize::MAX)).map(|p| t.records[v.result.records[p]].id);
+        (ids, first)
+    };
+    // in the grid: ↑ on the first row climbs into the header
+    if let Some(s) = v.sel {
+        if key == "up" && !shift && s.anchor == s.head && Some(s.head.0) == first {
+            v.col_sel = vec![s.head.1];
+            v.sel = None;
+            cx.notify();
+            return true;
+        }
+        return false;
+    }
+    let (Some(&last), true) = (v.col_sel.last(), v.rows_sel.is_empty()) else { return false };
+    let Some(at) = ids.iter().position(|f| *f == last) else { return false };
+    match key {
+        "enter" | "f2" if v.col_sel.len() == 1 => v.begin_rename(Rename::Field(last), window, cx),
+        "left" | "right" => {
+            let to = if key == "left" { at.saturating_sub(1) } else { (at + 1).min(ids.len() - 1) };
+            if shift { if !v.col_sel.contains(&ids[to]) { v.col_sel.push(ids[to]); } } else { v.col_sel = vec![ids[to]]; }
+            cx.notify();
+        }
+        "down" => {
+            let Some(r) = first else { return true };
+            v.col_sel.clear();
+            v.sel = Some(Sel { anchor: (r, last), head: (r, last) });
+            cx.notify();
+        }
+        "up" => {}
+        _ => return false,
+    }
+    true
 }

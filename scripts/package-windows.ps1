@@ -32,42 +32,39 @@ try {
     # The dist profile (Cargo.toml), minus `strip`: MSVC keeps symbols out of
     # the exe anyway, and stripping would drop the .pdb kept below.
     $env:CARGO_PROFILE_DIST_STRIP = 'none'
-    & cargo build --profile dist --locked
+    # Google sign-in's desktop client secret is built in (crates/core/src/remote/cloud/signin.rs); 0.2.2 shipped without it
+    # and couldn't sign in. Required outside CI; checked in both exes.
+    $google = $env:QUIET_GOOGLE_DESKTOP_SECRET
+    if (!$google -and !$env:CI) { throw 'Set QUIET_GOOGLE_DESKTOP_SECRET (Google sign-in) before packaging a release' }
+    # quiet.exe is crates/cli-shim, which runs quiet_md.exe as the command line (src/main.rs `cli_args`).
+    & cargo build --profile dist --locked -p quiet_md -p quiet_cli_shim
     if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
+    if ($google) {
+        foreach ($exe in 'quiet_md.exe') {
+            # Every 8-byte piece, not the whole string: an x86_64 build may make it from 8-byte immediates.
+            $bytes = [IO.File]::ReadAllBytes((Resolve-Path "target/dist/$exe")); $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+            for ($i = 0; $i -lt $google.Length; $i += 8) {
+                if (!$text.Contains($google.Substring($i, [Math]::Min(8, $google.Length - $i)))) { throw "$exe was built without the Google sign-in secret (stale build cache?)" }
+            }
+        }
+    }
     $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
     New-Item -ItemType Directory -Force $stage | Out-Null
     Copy-Item target/dist/quiet_md.exe $stage -Force
+    Copy-Item target/dist/quiet_shim.exe (Join-Path $stage 'quiet.exe') -Force
     Copy-Item target/dist/quiet_md_launcher.exe $stage -Force
     if (!$env:VCToolsRedistDir) { throw 'Run from a Visual Studio developer shell to locate the C++ runtime' }
     $runtime = Get-ChildItem (Join-Path $env:VCToolsRedistDir 'x64/Microsoft.VC*.CRT/vcruntime140.dll') | Select-Object -First 1
     if (!$runtime) { throw 'The redistributable x64 vcruntime140.dll was not found' }
     Copy-Item $runtime.FullName $stage -Force
-    Copy-Item LICENSE, THIRD_PARTY.md $stage -Force
-    # Debug symbols for the logged panic addresses; kept, not published.
-    Copy-Item target/dist/quiet_md.pdb (Join-Path $output "quiet-md-$version-windows-x64.pdb") -Force
-    if ($Portable) {
-        # 便携版: 根目录是启动器 `quiet_md.exe` 和一个空的 `portable` 标记,
-        # 程序本体与运行库在 `Program/`,用户文件都在 `<根>/Data`。
-        $pkg = Join-Path $output ([guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory -Force (Join-Path $pkg 'Program') | Out-Null
-        Copy-Item (Join-Path $stage 'quiet_md_launcher.exe') (Join-Path $pkg 'quiet_md.exe') -Force
-        Copy-Item (Join-Path $stage 'quiet_md.exe') (Join-Path $pkg 'Program/quiet_md.exe') -Force
-        Copy-Item (Join-Path $stage 'vcruntime140.dll') (Join-Path $pkg 'Program/vcruntime140.dll') -Force
-        Copy-Item (Join-Path $stage 'LICENSE'), (Join-Path $stage 'THIRD_PARTY.md') $pkg -Force
-        New-Item -ItemType File -Force (Join-Path $pkg 'portable') | Out-Null
-        $zipName = "quiet-md-$version-windows-x64-portable.zip"
-        $zip = Join-Path $output $zipName
-        Compress-Archive -Path (Join-Path $pkg '*') -DestinationPath $zip -Force
-        $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-        [System.IO.File]::WriteAllText("$zip.sha256", "$zipHash  $zipName`n", [System.Text.Encoding]::ASCII)
-        Write-Output "$mode portable: $zip"
-    }
     if (!$SkipInstaller) {
         $compilerArgs = @("/DAppVersion=$version", "/DAppSource=$stage", "/O$stage")
         if ($signed) {
             $signScript = Join-Path $PSScriptRoot 'sign-windows-file.ps1'
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $signScript -FilePath "$stage/quiet_md.exe" -CertificateThumbprint $CertificateThumbprint -TimestampUrl $TimestampUrl -SignTool $SignTool
-            if ($LASTEXITCODE -ne 0) { throw 'Application signing failed' }
+            foreach ($exe in 'quiet_md.exe', 'quiet.exe') {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $signScript -FilePath "$stage/$exe" -CertificateThumbprint $CertificateThumbprint -TimestampUrl $TimestampUrl -SignTool $SignTool
+                if ($LASTEXITCODE -ne 0) { throw "Signing $exe failed" }
+            }
             # Inno expands $q/$f itself; escape literal dollar signs in local paths.
             $ps = (Get-Command powershell.exe -CommandType Application).Source.Replace('$', '$$')
             $scriptPath = $signScript.Replace('$', '$$')
@@ -88,4 +85,25 @@ try {
         Copy-Item $installer, "$installer.sha256" $output -Force
         Write-Output "$mode installer: $(Join-Path $output $name)"
     }
+    if ($Portable) {
+        # 便携版: 根目录是启动器 `quiet_md.exe` 和一个空的 `portable` 标记,程序本体与
+        # 运行库在 `Program/`,用户文件都在 `<根>/Data`(crates/core/src/app_dirs.rs)。
+        $pkg = Join-Path $output ([guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force (Join-Path $pkg 'Program') | Out-Null
+        Copy-Item (Join-Path $stage 'quiet_md_launcher.exe') (Join-Path $pkg 'quiet_md.exe') -Force
+        Copy-Item (Join-Path $stage 'quiet_md.exe') (Join-Path $pkg 'Program/quiet_md.exe') -Force
+        Copy-Item (Join-Path $stage 'quiet.exe') (Join-Path $pkg 'Program/quiet.exe') -Force
+        Copy-Item (Join-Path $stage 'vcruntime140.dll') (Join-Path $pkg 'Program/vcruntime140.dll') -Force
+        Copy-Item LICENSE, THIRD_PARTY.md $pkg -Force
+        New-Item -ItemType File -Force (Join-Path $pkg 'portable') | Out-Null
+        $zipName = "quiet-md-$version-windows-x64-portable.zip"
+        $zip = Join-Path $output $zipName
+        Remove-Item $zip -Force -ErrorAction SilentlyContinue
+        Compress-Archive -Path (Join-Path $pkg '*') -DestinationPath $zip
+        $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+        [System.IO.File]::WriteAllText("$zip.sha256", "$zipHash  $zipName`n", [System.Text.Encoding]::ASCII)
+        Write-Output "$mode portable: $zip"
+    }
+    # Debug symbols for the logged panic addresses; kept, not published.
+    Copy-Item target/dist/quiet_md.pdb (Join-Path $output "quiet-md-$version-windows-x64.pdb") -Force
 } finally { Pop-Location }

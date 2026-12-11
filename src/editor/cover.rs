@@ -8,13 +8,16 @@ use super::emoji_picker::EmojiTarget;
 use super::overlays::at;
 use super::view::{Editor, EditorEvent, Menu};
 use crate::model::Cover;
-use crate::editor_theme::{self as theme, Theme, craft};
-use crate::editor_ui::{ROW_RADIUS, TipExt, icon, menu, menu_glyph, menu_row, panel};
+use super::core::TITLE;
+use crate::editor_theme::{self as theme, Theme};
+use crate::editor_ui::{TipExt, icon};
+use crate::design::{Button, ButtonSize, ButtonVariant, MenuItem, Popover, Separator, color};
 use super::image::picture;
 use gpui::{prelude::FluentBuilder, *};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
+use crate::design::Pointer;
 
 /// 官方图库: (title, file prefix, count) — `covers/<prefix>-<n>.jpg`, with
 /// 236×128 thumbnails under `covers/thumb/`.
@@ -96,62 +99,26 @@ fn preset_bytes(name: &str) -> Option<&'static [u8]> {
     crate::assets::get(&format!("covers/{name}.jpg"))
 }
 
-/// The header's icon / cover entry: 28 tall, 16px icon with 4px each side, 13pt
-/// secondary text, a grey hover.
-fn meta_entry(id: &'static str, ic: &'static str, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex_none()
-        .h(px(28.))
-        .pr(px(6.))
+/// The header's icon / cover entry: a quiet ghost button, shown on header hover.
+fn meta_entry(id: &'static str, ic: &'static str, label: &'static str) -> Button {
+    let touch = crate::design::touch();
+    Button::ghost(id)
         .mr(px(4.))
-        .flex()
-        .items_center()
-        .rounded(px(ROW_RADIUS))
-        .cursor_pointer()
-        .text_size(px(13.))
-        .line_height(px(28.))
-        .text_color(Theme::text_caption())
-        .opacity(0.)
-        .group_hover("doc-header", |s| s.opacity(1.))
-        .hover(|s| s.bg(Theme::fill_hover()))
-        .active(|s| s.bg(Theme::fill_pressed()))
-        .child(div().mx(px(4.)).child(icon(ic, 16., Theme::icon())))
-        .child(label)
+        .text_color(color::muted_foreground())
+        .when(!touch, |b| b.opacity(0.).group_hover("doc-header", |s| s.opacity(1.)))
+        .child(icon(ic, 16., color::muted_foreground()))
+        .label(label)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
-/// The toolbar's small buttons on the image:
-/// white with a hairline and a 1px drop, or (`primary`, 确认) the accent in
-/// white semibold; radius 9.
-fn toolbar_button(id: &'static str, label: &'static str, primary: bool) -> Stateful<Div> {
-    let (bg, hover, active, rim, color) = if primary {
-        (Theme::primary(), theme::c(craft::B600), theme::c(craft::B700), Theme::primary(), gpui::white())
-    } else {
-        (theme::ta(255, 255, 255, 0.92), theme::ta(255, 255, 255, 1.), theme::c(craft::N100), Theme::button_border(), Theme::text())
-    };
-    div()
-        .id(id)
+/// The toolbar's small buttons on the image: outline, or (`primary`, 确认)
+/// primary.
+fn toolbar_button(id: &'static str, label: &'static str, primary: bool) -> Button {
+    Button::new(id, if primary { ButtonVariant::Primary } else { ButtonVariant::Outline })
+        .sized(ButtonSize::Tool)
         .ml(px(8.))
         .min_w(px(60.))
-        .px(px(10.))
-        .py(px(4.))
-        .flex()
-        .justify_center()
-        .items_center()
-        .border_1()
-        .border_color(rim)
-        .rounded(px(9.))
-        .shadow(theme::shadow_button())
-        .text_size(px(13.))
-        .line_height(px(18.))
-        .when(primary, |d| d.font_weight(FontWeight::SEMIBOLD))
-        .text_color(color)
-        .bg(bg)
-        .hover(move |s| s.bg(hover))
-        .active(move |s| s.bg(active))
-        .cursor_pointer()
-        .child(label)
+        .label(label)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
@@ -289,17 +256,24 @@ impl Editor {
     // ---- header
 
     /// The 添加图标 / 添加封面 row: shown on header hover.
-    pub(super) fn header_entries(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Touch has no hover: the row shows, in its own line above the title, while the title has the
+    /// caret (a hidden row over a phone's title took the taps meant for the title).
+    pub(super) fn header_entries(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let doc = &self.core.doc;
-        let nothing_to_add = self.markdown || (doc.icon.is_some() && doc.cover.is_some());
-        if self.read_only || (nothing_to_add && !self.info.hidden) {
+        let nothing_to_add = (self.markdown || (doc.icon.is_some() && doc.cover.is_some())) && self.has_props_panel();
+        let info_hidden = self.info.hidden && crate::settings::doc_info();
+        if self.read_only || (nothing_to_add && !info_hidden) {
             return None;
         }
+        let touch = crate::design::touch();
+        if touch && !(self.core.sel.head.block == TITLE && self.focus.is_focused(window)) { return None }
         Some(
             div()
-                .absolute()
-                .top(px(20.))
-                .left_0()
+                .when(!touch, |d| d.absolute().top(px(20.)))
+                .when(touch, |d| d.mb(px(8.)))
+                // optically flush: the first glyph, not the ghost's box, lines up with the title;
+                // the hover fill may stand out to the left (the ghost's px-2)
+                .left(px(-8.))
                 .h(px(28.))
                 .flex()
                 // A Markdown file has neither.
@@ -309,7 +283,8 @@ impl Editor {
                 .when(doc.cover.is_none() && !self.markdown, |d| d.child(meta_entry("add-doc-cover", "image", crate::settings::text("添加封面")).relative()
                     .child({ let bounds = self.cover_ui.edit_bounds.clone(); canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().inset_0() })
                     .on_click(cx.listener(|e, _, _, cx| e.add_cover(cx)))))
-                .when(self.info.hidden, |d| d.child(meta_entry("show-doc-info", "doc-info", crate::settings::text("展示文档信息")).on_click(cx.listener(|e, _, _, cx| e.show_info(cx)))))
+                .when(!self.has_props_panel(), |d| d.child(meta_entry("add-doc-props", "list", crate::settings::text("添加属性")).on_click(cx.listener(|e, _, window, cx| e.add_prop(window, cx)))))
+                .when(info_hidden, |d| d.child(meta_entry("show-doc-info", "doc-info", crate::settings::text("展示文档信息")).on_click(cx.listener(|e, _, _, cx| e.show_info(cx)))))
                 .into_any_element(),
         )
     }
@@ -326,8 +301,8 @@ impl Editor {
                 .relative()
                 .flex_none()
                 .size(px(40.))
-                // (55.25 line − 40) / 2: the glyphs share a baseline.
-                .mt(px(7.625))
+                // (55.25 line − 40) / 2: the glyphs share a baseline (a smaller title, 外观 › 标题, less).
+                .mt(px(((theme::title().line_height - 40.) / 2.).max(0.)))
                 .mr(px(6.))
                 .flex()
                 .items_center()
@@ -338,7 +313,7 @@ impl Editor {
                 .child(ic)
                 .child(canvas(move |b, _, _| record.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
                 .when(!ro, |d| {
-                    d.cursor_pointer()
+                    d.cursor_control()
                         .when(open, |d| d.bg(Theme::fill_hover()))
                         .hover(|s| s.bg(Theme::fill_hover()))
                         .when(!open, |d| d.tip(crate::settings::text("更换图标"), None))
@@ -388,13 +363,13 @@ impl Editor {
                 ),
             });
         let tip = drag.filter(|d| !d.moved).map(|_| {
-            // A dark tip: near-black glass, white 12pt.
+            // A dark tip: near-black glass, white 12pt, in either look (a literal colour, as over a photo).
             div().absolute().inset_0().flex().items_center().justify_center().child(
                 div()
                     .px(px(12.))
                     .py(px(6.))
                     .rounded(px(8.))
-                    .bg(theme::ca(craft::N950, 0.72))
+                    .bg(theme::rgbaf(0x14, 0x15, 0x17, 0.72))
                     .text_size(px(12.))
                     .line_height(px(18.))
                     .text_color(gpui::white())
@@ -445,18 +420,14 @@ impl Editor {
     pub(super) fn cover_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let loaded = self.cover_ui.geo.get().is_some();
         let item = |id: &'static str, ic: &'static str, label: &'static str| {
-            let g = SharedString::from(id);
-            menu_row(id, g.clone())
+            MenuItem::new(id)
                 .pr(px(16.))
-                .whitespace_nowrap()
-                .child(menu_glyph(ic, 16., g))
-                .child(label)
+                .leading(icon(ic, 16., color::muted_foreground()))
+                .label(label)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
-        let el = menu()
-            .id("cover-menu")
-            .occlude()
-            .py(px(crate::editor_ui::MENU_PAD_Y))
+        let el = Popover::new("cover-menu")
+            .menu().w(px(crate::design::menu_w::SM))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(item("cover-pick", "image", crate::settings::text("选择图片")).on_click(cx.listener(|e, _, _, cx| e.open_cover_menu(Some(Menu::CoverPick { upload: false }), cx))))
             .when(loaded, |d| d.child(item("cover-move", "move", crate::settings::text("调整图片位置")).on_click(cx.listener(|e, _, _, cx| e.start_cover_drag(cx)))))
@@ -480,28 +451,17 @@ impl Editor {
                 .mr(px(24.))
                 .flex()
                 .items_center()
-                .cursor_pointer()
+                .cursor_control()
                 .when(on, |d| {
                     d.font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Theme::primary())
-                        .child(div().absolute().bottom(px(-0.5)).left_0().right_0().h(px(2.)).rounded(px(1.)).bg(Theme::primary()))
+                        .text_color(crate::design::color::foreground())
+                        .child(div().absolute().bottom(px(-0.5)).left_0().right_0().h(px(2.)).rounded(px(1.)).bg(crate::design::color::foreground()))
                 })
                 .when(!on, |d| d.text_color(Theme::text_caption()).hover(|s| s.text_color(Theme::text())))
                 .child(label)
                 .on_click(cx.listener(move |e, _, _, cx| e.open_cover_menu(Some(Menu::CoverPick { upload: to_upload }), cx)))
         };
-        let action = |id: &'static str| {
-            div()
-                .id(id)
-                .h(px(26.))
-                .px(px(6.))
-                .flex()
-                .items_center()
-                .rounded(px(ROW_RADIUS))
-                .cursor_pointer()
-                .hover(|s| s.bg(Theme::fill_hover_strong()).text_color(Theme::text()))
-                .active(|s| s.bg(Theme::fill_pressed()))
-        };
+        let action = |id: &'static str| Button::ghost(id).text_color(color::muted_foreground());
         let header = div()
             .flex_none()
             .h(px(44.))
@@ -522,13 +482,13 @@ impl Editor {
                     .when(!upload, |d| {
                         d.child(
                             action("cover-random")
-                                .child(div().mr(px(4.)).child(icon("shuffle", 16., Theme::icon())))
-                                .child(crate::settings::text("随机"))
+                                .child(icon("shuffle", 16., color::muted_foreground()))
+                                .label(crate::settings::text("随机"))
                                 .on_click(cx.listener(|e, _, _, cx| e.random_cover(cx))),
                         )
-                        .child(div().mx(px(10.)).w(px(1.)).h(px(16.)).bg(Theme::line_divider()))
+                        .child(Separator::new().vertical().mx(px(10.)).h(px(16.)))
                     })
-                    .child(action("cover-panel-remove").child(crate::settings::text("移除")).on_click(cx.listener(|e, _, _, cx| {
+                    .child(action("cover-panel-remove").label(crate::settings::text("移除")).on_click(cx.listener(|e, _, _, cx| {
                         e.menu = None;
                         e.set_cover(None, cx);
                     }))),
@@ -541,24 +501,10 @@ impl Editor {
                 .items_center()
                 .justify_center()
                 .child(
-                    // The primary button: the accent, white 13pt semibold, radius 9.
-                    div()
-                        .id("cover-upload")
+                    Button::primary("cover-upload")
+                        .sized(ButtonSize::Sm)
                         .min_w(px(270.))
-                        .px(px(16.))
-                        .rounded(px(9.))
-                        .text_size(px(13.))
-                        .line_height(px(30.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .flex()
-                        .justify_center()
-                        .bg(Theme::primary())
-                        .shadow(theme::shadow_button())
-                        .hover(|s| s.bg(theme::c(craft::B600)))
-                        .active(|s| s.bg(theme::c(craft::B700)))
-                        .text_color(gpui::white())
-                        .cursor_pointer()
-                        .child(crate::settings::text("上传图片"))
+                        .label(crate::settings::text("上传图片"))
                         .on_click(cx.listener(|e, _, window, cx| {
                             e.menu = None;
                             e.upload_cover(window, cx);
@@ -588,7 +534,7 @@ impl Editor {
                             .h(px(64.))
                             .mx(px(6.))
                             .mb(px(10.))
-                            .cursor_pointer()
+                            .cursor_control()
                             .child(img(SharedString::from(format!("covers/thumb/{name}.jpg"))).size_full().rounded(px(6.)).object_fit(ObjectFit::Cover))
                             .child(
                                 // A hairline over the thumbnail; darker under the pointer.
@@ -599,8 +545,8 @@ impl Editor {
                                     .rounded(px(6.))
                                     .border_1()
                                     .border_color(Theme::swatch_border())
-                                    .hover(|s| s.bg(theme::ca(craft::N1000, 0.15)))
-                                    .active(|s| s.bg(theme::ca(craft::N1000, 0.2))),
+                                    .hover(|s| s.bg(theme::rgbaf(0, 0, 0, 0.15)))
+                                    .active(|s| s.bg(theme::rgbaf(0, 0, 0, 0.2))),
                             )
                             .on_click(cx.listener(move |e, _, _, cx| e.apply_preset(&name, cx))),
                     );
@@ -617,12 +563,11 @@ impl Editor {
                 .overflow_y_scroll()
                 .track_scroll(&self.cover_ui.gallery_scroll)
                 .child(list)
+                .child(crate::design::scroll::bar("cover-gallery", &self.cover_ui.gallery_scroll, 0.))
                 .into_any_element()
         };
-        // The second-level panel: white, hairline, radius 12, the panel drop.
-        let el = panel()
-            .id("cover-panel")
-            .occlude()
+        // The second-level panel.
+        let el = Popover::new("cover-panel")
             .w(px(PANEL_W))
             .h(px(h))
             .flex()

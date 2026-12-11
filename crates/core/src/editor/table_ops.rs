@@ -56,7 +56,7 @@ pub fn first_row_text(t: &Table) -> Vec<BlockId> {
     out
 }
 
-fn text_blocks(blocks: &[Block], out: &mut Vec<BlockId>) {
+pub(super) fn text_blocks(blocks: &[Block], out: &mut Vec<BlockId>) {
     for b in blocks {
         if b.kind.has_text() {
             out.push(b.id);
@@ -119,6 +119,33 @@ impl Core {
         out
     }
 
+    /// 转为公式 on selected cells: each paragraph's words in them become one inline equation of
+    /// them, cell by cell (Feishu's), as one undo step; a code block, a blank line and one holding an
+    /// inline object are left. Returns how many were turned.
+    pub fn cells_to_equations(&mut self) -> usize {
+        let ids: Vec<BlockId> = self.cell_text_blocks().into_iter().filter(|id| {
+            !self.is_code(*id) && self.text_of(*id).is_some_and(|t| !t.text.trim().is_empty() && t.runs.iter().all(|r| r.marks.inline.is_none()))
+        }).collect();
+        if ids.is_empty() { return 0 }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        for id in &ids {
+            let Some(t) = self.text_of(*id) else { continue };
+            let mut marks = t.runs.first().map(|r| r.marks.clone()).unwrap_or_default();
+            marks.code = false;
+            marks.link = None;
+            marks.inline = Some(crate::docxml::to_inline(InlineKind::Equation(t.plain_text())));
+            let n = t.len();
+            let mut ins = RichText::default();
+            ins.push(super::core::EQUATION, marks);
+            if let Some(t) = self.text_mut(*id) { t.replace(0..n, &ins); }
+        }
+        for p in [&mut self.sel.anchor, &mut self.sel.head] {
+            if ids.contains(&p.block) { p.offset = p.offset.min(super::core::EQUATION.len()); }
+        }
+        ids.len()
+    }
+
     /// The selected cells as (row, column) origins.
     pub fn selected_cells(&self) -> Vec<(usize, usize)> {
         self.cell_range().and_then(|(id, r)| Some(self.table(id)?.cells_in(r))).unwrap_or_default()
@@ -151,6 +178,16 @@ impl Core {
         if let Some(id) = first_leaf(&t.rows[r][c].blocks) {
             self.sel = Selection::caret(Pos::new(id, 0));
         }
+    }
+
+    /// Shift+↑/↓ from the first / last text block of a cell leaves the cell's
+    /// text: that one cell becomes the selection (Feishu). None anywhere else.
+    pub fn cell_edge_sel(&self, id: BlockId, down: bool) -> Option<CellSel> {
+        let (table, r, c) = self.cell_of(id)?;
+        let mut ids = vec![];
+        text_blocks(&self.table(table)?.rows.get(r)?.get(c)?.blocks, &mut ids);
+        let edge = if down { ids.last() } else { ids.first() };
+        (edge == Some(&id)).then_some(CellSel { table, anchor: (r, c), head: (r, c), kind: CellSelKind::Range })
     }
 
     pub fn select_cells(&mut self, s: CellSel) {
@@ -188,7 +225,8 @@ impl Core {
         if h == 0 || w == 0 {
             return false;
         }
-        let src = src.clone();
+        let mut src = src.clone();
+        for cell in src.rows.iter_mut().flatten() { self.pasted_comments(&mut cell.blocks); }
         self.edit_table(table, |t| {
             while t.rows.len() < r0 + h {
                 t.insert_row(t.rows.len());
@@ -322,13 +360,23 @@ impl Core {
         self.caret_in_cell(s.table, s.anchor.0, s.anchor.1);
     }
 
-    /// Commits a column resize; false when nothing changed.
-    pub fn table_set_width(&mut self, table: BlockId, col: usize, w: f32) -> bool {
+    /// Commits a column resize; false when nothing changed. A table that filled its text column
+    /// (`Table::fits`, drawn in one `avail` wide) keeps its other columns as they were drawn.
+    pub fn table_set_width(&mut self, table: BlockId, col: usize, w: f32, avail: f32) -> bool {
         let w = w.max(Table::MIN_WIDTH).round();
-        if self.table(table).and_then(|t| t.col_widths.get(col)).is_none_or(|x| *x == w) {
+        let Some(mut widths) = self.table(table).map(|t| t.widths_in(avail)) else { return false };
+        if widths.get(col).is_none_or(|x| *x == w) {
             return false;
         }
-        self.edit_table(table, |t| t.col_widths[col] = w)
+        widths[col] = w;
+        self.edit_table(table, |t| t.col_widths = widths)
+    }
+
+    /// 自动换行 off (`nowrap`) or on for columns `cols`; false when nothing changed.
+    pub fn table_set_nowrap(&mut self, table: BlockId, cols: std::ops::Range<usize>, nowrap: bool) -> bool {
+        let Some(t) = self.table(table) else { return false };
+        if cols.clone().filter(|&c| c < t.ncols()).all(|c| t.nowrap(c) == nowrap) { return false; }
+        self.edit_table(table, |t| t.set_nowrap(cols, nowrap))
     }
 
     /// 均分列宽: every column gets the average width.
@@ -368,6 +416,72 @@ impl Core {
         true
     }
 
+    /// 填充柄 (#599): the selected cells carried on to slot `to`, down, up, right or left, whichever
+    /// way `to` lies past them (down or up first): each line going that way goes on as a series where
+    /// its cells are plain text that has one (`table::fill::series`: numbers, 第1章, 周一 …), or with
+    /// `Fill::Copy`, and otherwise repeats them, content, colour and alignment. Refused where a merged
+    /// cell is in the way. The selection grows over the filled cells.
+    pub fn table_fill(&mut self, to: (usize, usize), mode: crate::table::fill::Fill) -> bool {
+        use crate::table::{fill, model as tm};
+        let Some((id, r)) = self.cell_range() else { return false };
+        let Some(t) = self.table(id) else { return false };
+        let (nr, nc) = (t.rows.len(), t.ncols());
+        let (to_r, to_c) = (to.0.min(nr.saturating_sub(1)), to.1.min(nc.saturating_sub(1)));
+        // which way, and the cells it reaches
+        let (down, up, right, left) = (to_r > r.bottom, to_r < r.top, to_c > r.right, to_c < r.left);
+        let vertical = down || up;
+        if !(vertical || right || left) { return false }
+        let target = if down { CellRange { top: r.bottom + 1, bottom: to_r, ..r } } else if up { CellRange { top: to_r, bottom: r.top - 1, ..r } }
+            else if right { CellRange { left: r.right + 1, right: to_c, ..r } } else { CellRange { left: to_c, right: r.left - 1, ..r } };
+        let whole = CellRange { top: r.top.min(target.top), bottom: r.bottom.max(target.bottom), left: r.left.min(target.left), right: r.right.max(target.right) };
+        let merged = (whole.top..=whole.bottom).any(|y| (whole.left..=whole.right).any(|x| { let c = &t.rows[y][x]; c.colspan > 1 || c.rowspan > 1 || c.is_covered() }));
+        if merged { return false }
+        // one line at a time along the drag: (the source slots, the target slots nearest first)
+        let lines: Vec<(Vec<(usize, usize)>, Vec<(usize, usize)>)> = if vertical {
+            (r.left..=r.right).map(|x| ((r.top..=r.bottom).map(|y| (y, x)).collect(),
+                if down { (target.top..=target.bottom).map(|y| (y, x)).collect() } else { (target.top..=target.bottom).rev().map(|y| (y, x)).collect() })).collect()
+        } else {
+            (r.top..=r.bottom).map(|y| ((r.left..=r.right).map(|x| (y, x)).collect(),
+                if right { (target.left..=target.right).map(|x| (y, x)).collect() } else { (target.left..=target.right).rev().map(|x| (y, x)).collect() })).collect()
+        };
+        let back = up || left;
+        // a cell's words, when it is one line of plain text (no styles, links or objects in it)
+        let plain = |c: &TableCell| -> Option<String> {
+            let [b] = c.blocks.as_slice() else { return None };
+            (matches!(b.kind, BlockKind::Text) && b.children.is_empty() && b.text.runs.iter().all(|r| r.marks == Marks::default()) && !b.text.text.contains('\u{fffc}')).then(|| b.text.text.clone())
+        };
+        let field = |ty| tm::Field { id: 0, name: String::new(), ty, opts: tm::FieldOpts::default(), desc: String::new() };
+        let mut writes: Vec<((usize, usize), TableCell)> = vec![];
+        for (src, dst) in &lines {
+            let cells: Vec<&TableCell> = src.iter().map(|&(y, x)| &t.rows[y][x]).collect();
+            // the source cell each target repeats (its look, and its content when copied)
+            let like = |k: usize| if back { cells[(cells.len() - 1) - (k % cells.len())] } else { cells[k % cells.len()] };
+            let words: Option<Vec<String>> = cells.iter().map(|c| plain(c)).collect();
+            let series: Option<Vec<String>> = words.filter(|_| mode == fill::Fill::Series).map(|w| {
+                let nums: Option<Vec<f64>> = w.iter().map(|s| s.trim().parse::<f64>().ok().filter(|n| n.is_finite() && !s.trim().is_empty())).collect();
+                let (f, vals) = match nums {
+                    Some(n) => (field(tm::FieldType::Number), n.into_iter().map(tm::Value::Number).collect::<Vec<_>>()),
+                    None => (field(tm::FieldType::Text), w.into_iter().map(tm::Value::Text).collect()),
+                };
+                let out = fill::series(&f, &vals, dst.len(), back, fill::Fill::Series);
+                out.into_iter().map(|v| match v { tm::Value::Number(n) => if n.fract() == 0. && n.abs() < 1e15 { format!("{}", n as i64) } else { format!("{n}") }, tm::Value::Text(s) => s, _ => String::new() }).collect()
+            });
+            for (k, slot) in dst.iter().enumerate() {
+                let from = like(k);
+                let mut cell = TableCell { blocks: from.blocks.iter().map(Block::fresh_ids).collect(), bg: from.bg.clone(), valign: from.valign.clone(), colspan: 1, rowspan: 1 };
+                if let Some(words) = &series && let Some(b) = cell.blocks.first_mut() { b.text = RichText::plain(words[k].clone()); }
+                writes.push((*slot, cell));
+            }
+        }
+        let changed = writes.iter().any(|((y, x), c)| { let old = &t.rows[*y][*x]; plain(old) != plain(c) || old.bg != c.bg || old.valign != c.valign || plain(old).is_none() });
+        if !changed { return false }
+        self.edit_table(id, |t| for ((y, x), c) in writes { t.rows[y][x] = c; });
+        let anchor = if back { (whole.bottom, whole.right) } else { (whole.top, whole.left) };
+        let head = if back { (whole.top, whole.left) } else { (whole.bottom, whole.right) };
+        self.select_cells(CellSel { table: id, anchor, head, kind: CellSelKind::Range });
+        true
+    }
+
     /// The selected cells as a table of their own (copy).
     pub fn selected_cells_content(&self) -> Vec<Block> {
         let Some((id, r)) = self.cell_range() else { return vec![] };
@@ -376,7 +490,9 @@ impl Core {
             col_widths: t.col_widths[r.left..=r.right].to_vec(),
             header_rows: if r.top == 0 { t.header_rows } else { 0 },
             header_col: t.header_col && r.left == 0,
+            caption: None,
             rows: t.rows[r.top..=r.bottom].iter().map(|row| row[r.left..=r.right].to_vec()).collect(),
+            nowrap: (r.left..=r.right).map(|c| t.nowrap(c)).collect(),
         };
         sub.repair();
         vec![Block::new(BlockKind::Table(sub), RichText::default()).fresh_ids()]
@@ -394,9 +510,11 @@ mod tests {
             col_widths: vec![Table::DEFAULT_WIDTH; nc],
             header_rows: 0,
             header_col: false,
+            caption: None,
             rows: (0..nr)
                 .map(|r| (0..nc).map(|c| TableCell { blocks: vec![Block::text(&format!("{r}{c}"))], ..TableCell::empty() }).collect())
                 .collect(),
+            nowrap: vec![],
         };
         let b = Block::new(BlockKind::Table(t), RichText::default());
         let id = b.id;
@@ -406,6 +524,38 @@ mod tests {
 
     fn text(c: &Core, id: BlockId, r: usize, col: usize) -> String {
         c.table(id).unwrap().rows[r][col].blocks.iter().map(|b| b.text.text.clone()).collect::<Vec<_>>().join("|")
+    }
+
+    #[test]
+    fn a_range_dragged_by_its_corner_fills_on() {
+        use crate::table::fill::Fill;
+        let (mut c, id) = core_with(4, 3);
+        // 5, 7 down: numbers going up by 2
+        { let t = c.table_mut(id).unwrap(); t.rows[0][0].blocks = vec![Block::text("5")]; t.rows[1][0].blocks = vec![Block::text("7")]; }
+        c.select_cells(CellSel { table: id, anchor: (0, 0), head: (1, 0), kind: CellSelKind::Range });
+        assert!(c.table_fill((3, 0), Fill::Series));
+        assert_eq!((text(&c, id, 2, 0), text(&c, id, 3, 0)), ("9".into(), "11".into()));
+        assert_eq!(c.cell_range().map(|(_, r)| (r.top, r.bottom, r.left, r.right)), Some((0, 3, 0, 0)));
+        c.undo();
+        assert_eq!(text(&c, id, 2, 0), "20");
+        // copied instead
+        c.select_cells(CellSel { table: id, anchor: (0, 0), head: (1, 0), kind: CellSelKind::Range });
+        assert!(c.table_fill((3, 0), Fill::Copy));
+        assert_eq!((text(&c, id, 2, 0), text(&c, id, 3, 0)), ("5".into(), "7".into()));
+        // text with a number, to the left; and a styled cell repeats as it is
+        let t = c.table_mut(id).unwrap();
+        t.rows[0][2].blocks = vec![Block::text("第3章")];
+        t.rows[1][2].blocks[0].text.runs[0].marks.bold = true;
+        c.select_cells(CellSel { table: id, anchor: (0, 2), head: (1, 2), kind: CellSelKind::Range });
+        assert!(c.table_fill((0, 0), Fill::Series));
+        assert_eq!((text(&c, id, 0, 1), text(&c, id, 0, 0)), ("第2章".into(), "第1章".into()));
+        assert_eq!(text(&c, id, 1, 0), "12");
+        assert!(c.table(id).unwrap().rows[1][0].blocks[0].text.runs[0].marks.bold);
+        // a merged cell in the way: nothing
+        c.select_cells(CellSel { table: id, anchor: (2, 1), head: (3, 2), kind: CellSelKind::Range });
+        c.table_merge();
+        c.select_cells(CellSel { table: id, anchor: (0, 1), head: (0, 1), kind: CellSelKind::Range });
+        assert!(!c.table_fill((3, 1), Fill::Series));
     }
 
     #[test]
@@ -467,7 +617,7 @@ mod tests {
         let t = c.table(id).unwrap();
         assert!(t.rows[0][1].bg.is_some() && t.rows[1][0].bg.is_none());
         assert_eq!(t.rows[0][0].valign.as_deref(), Some("middle"));
-        assert!(c.table_set_width(id, 0, 20.));
+        assert!(c.table_set_width(id, 0, 20., 0.));
         assert_eq!(c.table(id).unwrap().col_widths[0], Table::MIN_WIDTH);
         c.table_distribute(id);
         assert_eq!(c.table(id).unwrap().col_widths, vec![75., 75.]);
@@ -475,6 +625,20 @@ mod tests {
         c.table_toggle_header_col(id);
         let t = c.table(id).unwrap();
         assert!(t.header_rows == 1 && t.header_col);
+    }
+
+    #[test]
+    fn sizing_a_column_of_a_fitting_table_fixes_the_rest() {
+        let (mut c, id) = core_with(2, 3);
+        assert!(c.table(id).unwrap().fits());
+        // drawn 700 wide: 233 / 233 / 234; the middle one dragged to 300
+        assert!(!c.table_set_width(id, 1, 233., 700.), "dropped where it was");
+        assert!(c.table_set_width(id, 1, 300., 700.));
+        let t = c.table(id).unwrap();
+        assert_eq!(t.col_widths, vec![233., 300., 234.]);
+        assert!(!t.fits());
+        assert!(c.undo());
+        assert!(c.table(id).unwrap().fits());
     }
 
     #[test]
@@ -502,7 +666,7 @@ mod tests {
         assert_eq!((text(&c, id, 0, 0), text(&c, id, 2, 1), text(&c, id, 3, 2)), ("20".into(), "01".into(), "12".into()));
         assert_eq!(c.cell_range().map(|(_, r)| (r.top, r.bottom)), Some((2, 3)));
         c.select_cells(CellSel { table: id, anchor: (0, 2), head: (0, 2), kind: CellSelKind::Cols });
-        c.table_set_width(id, 2, 180.);
+        c.table_set_width(id, 2, 180., 0.);
         assert!(c.table_move_selected(0));
         let t = c.table(id).unwrap();
         assert_eq!(t.col_widths, vec![180., 100., 100.]);
@@ -523,5 +687,32 @@ mod tests {
         let t = c.table(id).unwrap();
         assert_eq!((t.rows[0][0].rowspan, t.rows[1][0].is_covered()), (2, true));
         assert_eq!((text(&c, id, 0, 0), text(&c, id, 0, 1), text(&c, id, 2, 0)), ("20|30".into(), "21".into(), "00".into()));
+    }
+
+    #[test]
+    fn shift_past_a_cells_edge_selects_just_that_cell() {
+        let (mut c, id) = core_with(2, 2);
+        let cell = |c: &Core, r: usize, col: usize| c.table(id).unwrap().rows[r][col].blocks.iter().map(|b| b.id).collect::<Vec<_>>();
+        // A second paragraph in cell (1, 0): only its first block leaves upward, only its last downward.
+        let extra = Block::text("more");
+        let (first, last) = (cell(&c, 1, 0)[0], extra.id);
+        if let BlockKind::Table(t) = &mut c.doc.blocks[0].kind { t.rows[1][0].blocks.push(extra); }
+        let one = CellSel { table: id, anchor: (1, 0), head: (1, 0), kind: CellSelKind::Range };
+        assert_eq!(c.cell_edge_sel(first, false), Some(one));
+        assert_eq!(c.cell_edge_sel(first, true), None);
+        assert_eq!(c.cell_edge_sel(last, true), Some(one));
+        assert_eq!(c.cell_edge_sel(last, false), None);
+        // Text outside a table has no cell to select.
+        let after = c.doc.blocks[1].id;
+        assert_eq!(c.cell_edge_sel(after, true), None);
+        // The single cell then takes what a dragged rectangle takes: a background.
+        c.select_cells(c.cell_edge_sel(last, true).unwrap());
+        assert_eq!(c.selected_cells(), vec![(1, 0)]);
+        c.table_set_bg(Some(ColorName("light-blue".into())));
+        let t = c.table(id).unwrap();
+        assert_eq!(t.rows[1][0].bg, Some(ColorName("light-blue".into())));
+        assert!(t.rows[0][0].bg.is_none() && t.rows[1][1].bg.is_none());
+        c.undo();
+        assert!(c.table(id).unwrap().rows[1][0].bg.is_none());
     }
 }

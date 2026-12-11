@@ -8,13 +8,17 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
-    /// Set cells of one table. Computed fields are not set this way.
+    /// Set cells of one table. Computed fields are not set this way. A record
+    /// whose cells change is stamped: 修改时间 now, 修改者 `Base::writer`.
     SetCells(Vec<(RecId, FieldId, Value)>),
-    /// Records with the row each lands on, rows ascending.
+    /// Put records' 修改时间 and 修改者 back (what undoing `SetCells` ends with).
+    Stamp(Vec<(RecId, i64, Option<String>)>),
+    /// Records with the row each lands on, rows ascending. A record whose
+    /// `ord` doesn't fit where it lands gets a key that does (`order::repair`).
     InsertRecords(Vec<(usize, Record)>),
     RemoveRecords(Vec<RecId>),
-    /// The manual order: every record id, once.
-    SetOrder(Vec<RecId>),
+    /// New sort keys for records: each goes where its key sorts among the rest.
+    Move(Vec<(RecId, String)>),
     InsertField { at: usize, field: Field, cells: Vec<(RecId, Value)> },
     RemoveField(FieldId),
     /// Replace a field's definition; `cells` (when given) replaces the whole column.
@@ -36,15 +40,14 @@ pub enum BaseOp {
 }
 
 /// What changed since the file was last written.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Dirty {
     /// Tables whose columns, order or name changed (or that are new): rewritten whole.
     pub schema: HashSet<TableId>,
-    /// Rows to write again, and rows to delete.
+    /// Rows to write again (a moved row too: its `_order` is in it), and rows to delete.
     pub rows: HashMap<TableId, HashSet<RecId>>,
     pub removed: HashMap<TableId, HashSet<RecId>>,
-    /// Row order changed.
-    pub order: HashSet<TableId>,
     /// Views or the table list changed (`_views`, `_tables`).
     pub meta: bool,
     /// Tables dropped from the file, by the name they were saved under.
@@ -62,13 +65,13 @@ impl Base {
     pub fn apply(&mut self, op: BaseOp, dirty: &mut Dirty) -> Vec<BaseOp> {
         match op {
             BaseOp::Table(tid, op) => {
-                let Some(t) = self.table_mut(tid) else { return vec![] };
-                t.apply(op, dirty).into_iter().map(|o| BaseOp::Table(tid, o)).collect()
+                let Base { tables, writer, .. } = self;
+                let Some(t) = tables.iter_mut().find(|t| t.id == tid) else { return vec![] };
+                t.apply(op, &writer.0, dirty).into_iter().map(|o| BaseOp::Table(tid, o)).collect()
             }
             BaseOp::InsertTable { at, table } => {
                 let id = table.id;
                 if self.table(id).is_some() { return vec![]; }
-                self.next_id = self.next_id.max(table.id).max(table.fields.iter().map(|f| f.id.max(f.opts.options.iter().map(|o| o.id).max().unwrap_or(0))).max().unwrap_or(0)).max(table.views.iter().map(|v| v.id).max().unwrap_or(0));
                 self.tables.insert(at.min(self.tables.len()), *table);
                 dirty.schema.insert(id);
                 dirty.meta = true;
@@ -96,13 +99,17 @@ impl Base {
 }
 
 impl Table {
-    pub fn apply(&mut self, op: Op, dirty: &mut Dirty) -> Vec<Op> {
+    /// `Base::apply` for one table's op; `writer` is who edits (`Base::writer`).
+    pub fn apply(&mut self, op: Op, writer: &str, dirty: &mut Dirty) -> Vec<Op> {
         let tid = self.id;
         match op {
             Op::SetCells(cells) => {
                 let now = field::now();
                 let index: HashMap<RecId, usize> = self.records.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
                 let mut old = Vec::with_capacity(cells.len());
+                // each record's stamp before this, once
+                let mut stamps = vec![];
+                let mut stamped = HashSet::new();
                 for (rid, fid, v) in cells {
                     let Some(&i) = index.get(&rid) else { continue };
                     let r = &mut self.records[i];
@@ -110,18 +117,31 @@ impl Table {
                     if *r.get(fid) == v { continue; }
                     old.push((rid, fid, r.get(fid).clone()));
                     r.set(fid, v);
+                    if stamped.insert(rid) { stamps.push((rid, r.modified, r.updated_by.clone())); }
                     r.modified = now;
+                    r.updated_by = Some(writer.to_string());
                     dirty.row(tid, rid);
                 }
                 if old.is_empty() { return vec![]; }
                 old.reverse();
-                vec![Op::SetCells(old)]
+                // the cells put back stamp the records again: the stamp after puts back theirs
+                vec![Op::SetCells(old), Op::Stamp(stamps)]
+            }
+            Op::Stamp(stamps) => {
+                let mut old = vec![];
+                for (rid, at, by) in stamps {
+                    let Some(r) = self.record_mut(rid) else { continue };
+                    if r.modified == at && r.updated_by == by { continue; }
+                    old.push((rid, std::mem::replace(&mut r.modified, at), std::mem::replace(&mut r.updated_by, by)));
+                    dirty.row(tid, rid);
+                }
+                if old.is_empty() { return vec![]; }
+                vec![Op::Stamp(old)]
             }
             Op::InsertRecords(recs) => {
                 let mut ids = vec![];
                 for (at, r) in recs {
                     if self.record(r.id).is_some() { continue; }
-                    self.next_rec = self.next_rec.max(r.id + 1);
                     self.next_auto = self.next_auto.max(r.auto + 1);
                     ids.push(r.id);
                     dirty.row(tid, r.id);
@@ -129,7 +149,8 @@ impl Table {
                     self.records.insert(at.min(self.records.len()), r);
                 }
                 if ids.is_empty() { return vec![]; }
-                dirty.order.insert(tid);
+                // new rows get keys; rows put back by undo kept theirs, which still fit
+                for id in super::order::repair(&mut self.records) { dirty.row(tid, id); }
                 vec![Op::RemoveRecords(ids)]
             }
             Op::RemoveRecords(ids) => {
@@ -147,20 +168,24 @@ impl Table {
                     row += 1;
                 }
                 if gone.is_empty() { return vec![]; }
-                dirty.order.insert(tid);
                 vec![Op::InsertRecords(gone)]
             }
-            Op::SetOrder(order) => {
-                let old: Vec<RecId> = self.records.iter().map(|r| r.id).collect();
-                if old == order || old.len() != order.len() { return vec![]; }
-                let mut by_id: HashMap<RecId, Record> = self.records.drain(..).map(|r| (r.id, r)).collect();
-                for id in &order { if let Some(r) = by_id.remove(id) { self.records.push(r); } }
-                // an order that named a record twice or missed one: the rest keep their places at the end
-                let mut rest: Vec<Record> = by_id.into_values().collect();
-                rest.sort_by_key(|r| old.iter().position(|id| *id == r.id));
-                self.records.extend(rest);
-                dirty.order.insert(tid);
-                vec![Op::SetOrder(old)]
+            Op::Move(keys) => {
+                let mut old = vec![];
+                let mut moving = vec![];
+                for (id, ord) in keys {
+                    let Some(i) = self.index_of(id).filter(|i| self.records[*i].ord != ord) else { continue };
+                    let mut r = self.records.remove(i);
+                    old.push((id, std::mem::replace(&mut r.ord, ord)));
+                    moving.push(r);
+                }
+                if moving.is_empty() { return vec![]; }
+                for r in moving {
+                    dirty.row(tid, r.id);
+                    let at = self.records.partition_point(|x| (x.ord.as_str(), x.id) < (r.ord.as_str(), r.id));
+                    self.records.insert(at, r);
+                }
+                vec![Op::Move(old)]
             }
             Op::InsertField { at, field, cells } => {
                 if self.field(field.id).is_some() { return vec![]; }
@@ -189,7 +214,10 @@ impl Table {
             Op::SetField { field, cells } => {
                 let Some(at) = self.fields.iter().position(|f| f.id == field.id) else { return vec![] };
                 let id = field.id;
+                // only the 唯一键 mark changed: `_fields` says so, the table's column stays as it is
+                let mark_only = cells.is_none() && FieldOpts { unique: field.opts.unique, ..self.fields[at].opts.clone() } == field.opts && Field { opts: field.opts.clone(), ..self.fields[at].clone() } == field;
                 let old = std::mem::replace(&mut self.fields[at], field);
+                if mark_only { dirty.meta = true; return vec![Op::SetField { field: old, cells: None }]; }
                 let old_cells = cells.map(|cells| {
                     let before: Vec<(RecId, Value)> = self.records.iter_mut().filter_map(|r| r.cells.remove(&id).map(|v| (r.id, v))).collect();
                     let index: HashMap<RecId, usize> = self.records.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
@@ -251,10 +279,27 @@ impl Table {
     }
 }
 
-/// Drop every mention of a removed field from a view.
+/// Point a view's mentions of fields at the ids in `to` (fields that got a new
+/// id when the file was read); the rest stay.
+pub fn rename_fields(o: &mut ViewOpts, to: &HashMap<FieldId, FieldId>) {
+    if to.is_empty() { return; }
+    let m = |f: &mut FieldId| if let Some(n) = to.get(f) { *f = *n; };
+    o.order.iter_mut().for_each(m);
+    o.hidden = o.hidden.drain().map(|mut f| { m(&mut f); f }).collect();
+    o.nowrap = o.nowrap.drain().map(|mut f| { m(&mut f); f }).collect();
+    o.widths = std::mem::take(&mut o.widths).into_iter().map(|(mut f, w)| { m(&mut f); (f, w) }).collect();
+    o.stats = std::mem::take(&mut o.stats).into_iter().map(|(mut f, s)| { m(&mut f); (f, s) }).collect();
+    o.filter.conds.iter_mut().for_each(|c| m(&mut c.field));
+    o.sorts.iter_mut().chain(o.groups.iter_mut()).for_each(|s| m(&mut s.field));
+    for rule in &mut o.colors { rule.filter.conds.iter_mut().for_each(|c| m(&mut c.field)); }
+    for f in [&mut o.stack, &mut o.cover, &mut o.date, &mut o.end].into_iter().flatten() { m(f); }
+}
+
+/// Drop every mention of a removed field from a view. (A new mention: `rename_fields` too.)
 fn forget_field(o: &mut ViewOpts, id: FieldId) {
     o.order.retain(|f| *f != id);
     o.hidden.remove(&id);
+    o.nowrap.remove(&id);
     o.widths.remove(&id);
     o.filter.conds.retain(|c| c.field != id);
     o.sorts.retain(|s| s.field != id);

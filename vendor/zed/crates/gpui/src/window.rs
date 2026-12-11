@@ -77,7 +77,7 @@ use self::a11y::A11y;
 use self::a11y::ROOT_NODE_ID;
 use crate::util::{
     atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
-    round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
+    round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel, snap_device_span,
 };
 pub use prompts::*;
 
@@ -2774,6 +2774,11 @@ impl Window {
         }
     }
 
+    /// quiet.md: the last frame's tab stops in tab order (a focus trap keeps to those it contains).
+    pub fn tab_stops(&mut self) -> Vec<FocusHandle> {
+        self.rendered_frame.tab_stops.ordered()
+    }
+
     /// Move focus to previous tab stop.
     pub fn focus_prev(&mut self, cx: &mut App) {
         if !self.focus_enabled {
@@ -3695,10 +3700,11 @@ impl Window {
     #[inline]
     fn snap_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
         let scale_factor = self.scale_factor();
-        let left = round_to_device_pixel(bounds.left().0, scale_factor);
-        let top = round_to_device_pixel(bounds.top().0, scale_factor);
-        let right = round_to_device_pixel(bounds.right().0, scale_factor).max(left);
-        let bottom = round_to_device_pixel(bounds.bottom().0, scale_factor).max(top);
+        // quiet.md: a non-empty side keeps at least one device pixel (#500)
+        let (left, right) =
+            snap_device_span(bounds.left().0 * scale_factor, bounds.right().0 * scale_factor);
+        let (top, bottom) =
+            snap_device_span(bounds.top().0 * scale_factor, bounds.bottom().0 * scale_factor);
         Bounds::from_corners(
             point(ScaledPixels(left), ScaledPixels(top)),
             point(ScaledPixels(right), ScaledPixels(bottom)),
@@ -4558,6 +4564,23 @@ impl Window {
         });
     }
 
+    /// The cursor style the last drawn frame asks for at `position` (`None`: the default arrow),
+    /// as if the mouse were there and nothing had captured it. Lets scripted checks read the
+    /// pointer an offscreen window would show anywhere on it without moving the mouse.
+    pub fn cursor_style_at(&self, position: Point<Pixels>) -> Option<CursorStyle> {
+        let hit = self.rendered_frame.hit_test(position);
+        let hovered = &hit.ids[..hit.hover_hitbox_count.min(hit.ids.len())];
+        self.rendered_frame
+            .cursor_styles
+            .iter()
+            .rev()
+            .fold_while(None, |style, request| match request.hitbox_id {
+                None => Done(Some(request.style)),
+                Some(id) => Continue(style.or_else(|| hovered.contains(&id).then_some(request.style))),
+            })
+            .into_inner()
+    }
+
     /// Updates the cursor style for the entire window at the platform level. A cursor
     /// style using this method will have precedence over any cursor style set using
     /// `set_cursor_style`. This method should only be called during the paint
@@ -5005,7 +5028,9 @@ impl Window {
                 corner_radii: Corners::default(),
                 color: shadow.color.opacity(opacity),
                 shape_bounds,
-                shape_corner_radii: corner_radii.scale(scale_factor),
+                // quiet.md: grow the corners with the spread as CSS does, so a ring drawn by a
+                // spread shadow (a focus halo) is as wide at the corners as along the sides.
+                shape_corner_radii: spread_corners(corner_radii, shadow.spread_radius).scale(scale_factor),
                 inset: false.into(),
                 pad: 0,
             });
@@ -6121,6 +6146,9 @@ impl Window {
         self.last_input_modality = match &event {
             PlatformInput::KeyDown(_) => InputModality::Keyboard,
             PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
+            // Quiet: files dragged in come with the pointer (the drop's targets go by hover), not
+            // as mouse moves: right after typing, a drop would otherwise land on nothing.
+            PlatformInput::FileDrop(FileDropEvent::Entered { .. } | FileDropEvent::Pending { .. } | FileDropEvent::Submit { .. }) => InputModality::Mouse,
             PlatformInput::Touch(_) => InputModality::Touch,
             _ => self.last_input_modality,
         };
@@ -6383,6 +6411,11 @@ impl Window {
                 self.dispatch_mouse_event(&down, cx);
                 cx.propagate_event = true;
                 self.dispatch_mouse_event(&up, cx);
+                // quiet.md: a finger leaves nothing hovered once lifted (UIKit has no hover for
+                // touches): park the pointer outside the window so the tapped row's hover style
+                // doesn't stay until the next touch.
+                self.mouse_position = point(px(-1.0e4), px(-1.0e4));
+                self.refresh();
             }
             RecognizedTouchGesture::TouchDrag(touch_drag) => {
                 self.mouse_position = touch_drag.start_position;
@@ -7186,6 +7219,30 @@ impl Window {
     /// into its own Mission Control space. Only has an effect on macOS.
     pub fn toggle_simple_fullscreen(&self) {
         self.platform_window.toggle_simple_fullscreen();
+    }
+
+    /// quiet.md: whether the system input method may compose in this window (`PlatformWindow::set_ime_active`).
+    pub fn set_ime_active(&self, active: bool) {
+        self.platform_window.set_ime_active(active);
+    }
+
+    /// quiet.md: the system's edit menu at `position`, or moved there when it already shows the
+    /// same `items` (`PlatformWindow::show_edit_menu`). `pick` runs with the item chosen, `None`
+    /// when it was closed without one. `false` where there is no system menu: draw one instead.
+    pub fn show_edit_menu(&self, position: Point<Pixels>, items: Vec<crate::EditMenuItem>, pick: impl Fn(Option<usize>, &mut Window, &mut App) + 'static, cx: &App) -> bool {
+        let handle = self.handle;
+        let async_cx = cx.to_async();
+        let pick = Rc::new(pick);
+        self.platform_window.show_edit_menu(position, items, Box::new(move |i| {
+            let pick = pick.clone();
+            // later, from GPUI's own loop: UIKit calls this from its menu's touch handling
+            async_cx.spawn(async move |cx| { cx.update_window(handle, |_, window, cx| pick(i, window, cx)).ok(); }).detach();
+        }))
+    }
+
+    /// quiet.md: puts away the system edit menu `show_edit_menu` showed.
+    pub fn hide_edit_menu(&self) {
+        self.platform_window.hide_edit_menu();
     }
 
     /// Updates the IME panel position suggestions for languages like japanese, chinese.
@@ -10311,6 +10368,57 @@ mod tests {
         });
     }
 
+    /// quiet.md (#500): a 0.5pt rule, laid out (`h(px(0.5))` like a menu separator) or painted as a
+    /// quad, is at least one device pixel at 1x, 1.25x, 1.5x, 2x and 3x, wherever it falls.
+    #[gpui::test]
+    fn test_half_point_rules_keep_a_device_pixel(cx: &mut TestAppContext) {
+        struct Rules;
+        impl Render for Rules {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let rule = || div().flex_none().h(px(0.5)).w(px(40.)).bg(hsla(0., 0., 0., 1.));
+                let mut col = div().flex().flex_col().size_full();
+                for i in 0..12 {
+                    col = col.child(div().flex_none().h(px(4. + i as f32 * 0.37))).child(rule());
+                }
+                col
+            }
+        }
+        let window = cx.add_window(|_, _| Rules);
+        for scale in [1., 1.25, 1.5, 2., 3.] {
+            cx.simulate_window_scale_factor_change(window.into(), scale);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let quads = &window.rendered_frame.scene.quads;
+                assert_eq!(quads.len(), 12, "at {scale}x");
+                for quad in quads {
+                    assert_eq!(quad.bounds.size.height, ScaledPixels(1.), "at {scale}x");
+                }
+            })
+            .unwrap();
+        }
+
+        test_underline_paint_at_scales(cx, |window| {
+            let scale = window.scale_factor();
+            for i in -50..50 {
+                let y = i as f32 / 23.;
+                window.next_frame.scene.clear();
+                window.paint_quad(crate::fill(
+                    Bounds::new(point(px(3.), px(y)), size(px(20.), px(0.5))),
+                    hsla(0., 0., 0., 1.),
+                ));
+                let bounds = window.next_frame.scene.quads[0].bounds;
+                let height = bounds.size.height.0;
+                assert!(height >= 1. && height <= (0.5 * scale).ceil(), "{y} at {scale}x: {height}");
+                let top = bounds.origin.y.0;
+                assert!((top - y * scale).abs() <= 1., "{y} at {scale}x: {top}");
+                if scale == 2. {
+                    let near = super::round_to_device_pixel(y, 2.);
+                    assert_eq!(top, near, "{y} at 2x moved");
+                }
+            }
+        });
+    }
+
     #[gpui::test]
     fn test_underline_exclusions_preserve_helvetica_warning_edge(cx: &mut TestAppContext) {
         test_underline_paint_at_scales(cx, |window| {
@@ -11038,4 +11146,17 @@ mod inspector_tests {
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
     }
+}
+
+/// quiet.md: CSS's outer shadow corner, the radius plus the spread, easing to sharp for a sharp
+/// corner (css-backgrounds-3 §7.1.1) and shrinking to zero for a negative spread.
+fn spread_corners(r: Corners<Pixels>, s: Pixels) -> Corners<Pixels> {
+    let grow = |r: Pixels| {
+        let (r, s) = (f32::from(r), f32::from(s));
+        if s <= 0. { return px((r + s).max(0.)); }
+        if r >= s { return px(r + s); }
+        let t = r / s - 1.;
+        px(r + s * (1. + t * t * t))
+    };
+    Corners { top_left: grow(r.top_left), top_right: grow(r.top_right), bottom_right: grow(r.bottom_right), bottom_left: grow(r.bottom_left) }
 }

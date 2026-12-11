@@ -41,11 +41,11 @@ pub fn is_block(src: &str) -> bool {
 
 /// Register the KaTeX fonts (MIT, bundled under assets/fonts/katex).
 pub fn load_fonts(cx: &App) {
-    let fonts = crate::assets::FILES
-        .iter()
+    let fonts: Vec<_> = crate::assets::all()
         .filter(|(p, _)| p.starts_with("fonts/katex/") && p.ends_with(".ttf"))
-        .map(|(_, b)| std::borrow::Cow::Borrowed(*b))
+        .map(|(_, b)| std::borrow::Cow::Borrowed(b))
         .collect();
+    if fonts.is_empty() { return } // on the web, until they come (src/assets.rs)
     let _ = cx.text_system().add_fonts(fonts);
 }
 
@@ -104,10 +104,13 @@ impl Math {
                     let _ = line.paint(point(origin.x + px(*x), origin.y + px(*y) - line.ascent), lh, TextAlign::Left, None, window, cx);
                 }
                 Item::Rect { x, y, w, h, color } => {
-                    window.paint_quad(fill(
-                        Bounds::new(point(origin.x + px(*x), origin.y + px(*y)), size(px(*w), px(*h))),
-                        *color,
-                    ));
+                    // a rule (a fraction's bar, 0.04em: under a pixel) lies on whole device pixels, at least one:
+                    // a quad fills only the pixels whose centres it covers, so a thinner one or one between two
+                    // rows vanished, by where the equation sat (`\frac{N}{2}` with no bar, `\frac{n}{2}` with one)
+                    let s = window.scale_factor();
+                    let (x0, x1) = on_pixels(f32::from(origin.x) + x, *w, s);
+                    let (y0, y1) = on_pixels(f32::from(origin.y) + y, *h, s);
+                    window.paint_quad(fill(Bounds::new(point(px(x0), px(y0)), size(px(x1 - x0), px(y1 - y0))), *color));
                 }
                 Item::Svg { x, y, w, h, path, color } => {
                     let b = Bounds::new(point(origin.x + px(*x), origin.y + px(*y)), size(px(*w), px(*h)));
@@ -116,6 +119,14 @@ impl Math {
             }
         }
     }
+}
+
+/// `[at, at + len)` in px moved onto device pixels (`scale` of them to a px): its edges rounded to
+/// the nearest, at least one pixel long, as browsers lay borders.
+fn on_pixels(at: f32, len: f32, scale: f32) -> (f32, f32) {
+    let a = (at * scale).round();
+    let b = ((at + len) * scale).round().max(a + 1.);
+    (a / scale, b / scale)
 }
 
 type Key = (String, bool, u32, u32, u32);
@@ -179,6 +190,23 @@ fn render_html(src: &str, display: bool) -> Option<String> {
             .ok()?
             .ok()
     })
+}
+
+thread_local! {
+    static VALID: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+}
+
+/// Whether KaTeX accepts `src` as math. Caption display uses this before
+/// laying anything out, so an invalid `$…$` can fall back to its source text.
+pub fn valid(src: &str) -> bool {
+    if let Some(hit) = VALID.with(|c| c.borrow().get(src).copied()) { return hit }
+    let ok = render_html(src, false).is_some();
+    VALID.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() > 2000 { c.clear(); }
+        c.insert(src.to_string(), ok);
+    });
+    ok
 }
 
 /// The equation as MathML (`<math>…</math>`), for HTML export.
@@ -460,8 +488,10 @@ fn css_color(v: &str) -> Option<Hsla> {
     Some(rgb_u32(rgb))
 }
 
+/// A colour the formula names (`\color{navy}`), written for a light page: in the dark it is
+/// mirrored like the page's own colours and lifted until it reads (black would vanish otherwise).
 fn rgb_u32(n: u32) -> Hsla {
-    rgb(n).into()
+    crate::theme::lift(crate::theme::adapt(rgb(n).into()), 4.5)
 }
 
 struct Engine<'a> {
@@ -1081,7 +1111,7 @@ impl Engine<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_block, parse, render_html};
+    use super::{is_block, on_pixels, parse, render_html, snap, FONT_PX};
 
     #[test]
     fn block_detection() {
@@ -1125,4 +1155,71 @@ mod tests {
         assert!(root.find("frac-line").is_some());
         assert!(render_html("\\frac{a", false).is_none());
     }
+
+    /// A fraction's bar (0.04em, half a pixel once snapped) is drawn whole device pixels thick
+    /// wherever the equation sits: the numerator's height (`N`, `N^2`, `\sqrt{N}`, a fraction in it)
+    /// moves it by any part of a pixel, and none of those may lose it.
+    #[test]
+    fn a_fraction_bar_is_always_on_a_pixel() {
+        for src in ["\\frac{n}{2}", "\\frac{N}{2}", "\\frac{N^2}{2}", "\\frac{\\sqrt{N}}{2}", "\\frac{\\frac{N}{2}}{3}", "\\frac{A_1}{B}"] {
+            let root = parse(&render_html(src, false).unwrap()).unwrap();
+            let bar = root.find("frac-line").unwrap_or_else(|| panic!("{src}: no bar"));
+            assert_eq!(bar.style("border-bottom-width"), Some("0.04em"), "{src}");
+        }
+        let h = snap(0.04 * FONT_PX);
+        assert_eq!(h, 0.5);
+        for scale in [1., 1.5, 2., 3.] {
+            for i in 0..400 {
+                let y = 30. + i as f32 / 97.;
+                let (a, b) = on_pixels(y, h, scale);
+                let (da, db) = (a * scale, b * scale);
+                assert!((da - da.round()).abs() < 1e-3 && (db - db.round()).abs() < 1e-3, "{y} at {scale}x: {da}..{db}");
+                assert!(db - da >= 0.999, "{y} at {scale}x: {da}..{db}");
+                // never more than half a device pixel from where it was laid out
+                assert!((da - y * scale).abs() <= 0.5 + 1e-3, "{y} at {scale}x");
+            }
+        }
+        // a wider rect keeps its length to within a device pixel
+        let (a, b) = on_pixels(10.3, 7.4, 2.);
+        assert!(((b - a) - 7.4).abs() <= 0.5);
+    }
 }
+
+/// The web's text system: cosmic-text with only the page's fonts (web/fonts) and KaTeX's, no
+/// system ones. The guide's 常用写法 (matrix and cases brackets: KaTeX_Size1–4, which have no
+/// 'm') panicked there and froze the page (docs/testing/web-e2e-cases.md C5b).
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod web_font_tests {
+    #[test]
+    fn guide_formulas_lay_out_in_the_web_fonts() {
+        use std::borrow::Cow;
+        let platform = std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Inter"));
+        let ts = gpui::WindowTextSystem::new(std::sync::Arc::new(gpui::TextSystem::new(platform)));
+        let mut fonts: Vec<Cow<'static, [u8]>> = vec![Cow::Borrowed(include_bytes!("../../web/fonts/Inter-Regular.ttf")), Cow::Borrowed(include_bytes!("../../web/fonts/JetBrainsMono-Regular.ttf"))];
+        fonts.extend(crate::assets::all().filter(|(p, _)| p.starts_with("fonts/katex/") && p.ends_with(".ttf")).map(|(_, b)| Cow::Borrowed(b)));
+        assert!(fonts.len() > 10, "KaTeX's fonts are bundled");
+        ts.add_fonts(fonts).unwrap();
+        let inter = ts.resolve_font(&gpui::font("Inter"));
+        for family in ["KaTeX_Size1", "KaTeX_Size2", "KaTeX_Size3", "KaTeX_Size4", "KaTeX_AMS"] {
+            assert_ne!(ts.resolve_font(&gpui::font(family)), inter, "{family} loads as itself");
+        }
+        // a family nobody has falls back to one there is
+        let _ = ts.resolve_font(&gpui::font("No Such Font"));
+        // Linux's desktop text system is the same with the system's fonts behind: there the
+        // skipped families fell back to a system face, and a matrix's parentheses came out small
+        // and a cases brace in pieces (#516).
+        let desktop = gpui::WindowTextSystem::new(std::sync::Arc::new(gpui::TextSystem::new(std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new("Inter")))));
+        desktop.add_fonts(crate::assets::all().filter(|(p, _)| p.starts_with("fonts/katex/") && p.ends_with(".ttf")).map(|(_, b)| Cow::Borrowed(b)).collect()).unwrap();
+        let nobody = desktop.resolve_font(&gpui::font("No Such Font"));
+        for family in ["KaTeX_Size1", "KaTeX_Size2", "KaTeX_Size3", "KaTeX_Size4", "KaTeX_AMS"] {
+            assert_ne!(desktop.resolve_font(&gpui::font(family)), nobody, "{family} loads as itself beside the system's fonts");
+        }
+        for src in [r"\frac{a}{b} + \sqrt{x}", r"\sum_{i=1}^{n} i = \frac{n(n+1)}{2}", r"\int_0^1 x^2 \, dx = \frac{1}{3}", r"\lim_{x \to 0} \frac{\sin x}{x} = 1",
+            r"A = \begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}", r"f(x) = \begin{cases} x & x \ge 0 \\ -x & x < 0 \end{cases}", r"\left[ \frac{a}{b} \right] \Bigg\{ x \Bigg\}", r"\mathbb{E}[X] = \sum_x x \, P(X=x)"] {
+            let root = super::parse(&super::render_html(src, true).unwrap()).unwrap();
+            let m = super::Engine { ts: &ts, eqno: 0 }.root(&root, true, 16., gpui::black());
+            assert!(m.width > 0. && m.ascent + m.depth > 0., "{src}");
+        }
+    }
+}
+

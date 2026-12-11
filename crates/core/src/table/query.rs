@@ -114,6 +114,7 @@ impl<'a> Texts<'a> {
     fn of<'v>(&self, v: &'v Value) -> Cow<'v, str> {
         match (v, &self.titles) {
             (Value::Empty, _) => Cow::Borrowed(""),
+            (Value::Text(s), _) if self.f.ty == FieldType::Note => Cow::Borrowed(field::note_title(s)),
             (Value::Text(s), _) => Cow::Borrowed(s),
             (Value::Links(ids), Some(titles)) => Cow::Owned(ids.iter().map(|id| match titles.get(id) {
                 Some(t) if !t.is_empty() => t.clone(),
@@ -223,6 +224,10 @@ fn date_range(d: DateRef, value: &str, today: i64) -> Option<(i64, i64)> {
 
 /// None: the condition says nothing yet (its field is gone, or its value is
 /// still to be typed), so it is left out rather than emptying the table.
+/// Whether a condition says anything yet (a value given, or an operator that needs none): one that
+/// doesn't filters nothing and colours nothing.
+pub fn cond_active(base: &Base, t: &Table, c: &Cond, today: i64) -> bool { compile(base, t, c, today).is_some() }
+
 fn compile<'a>(base: &'a Base, t: &'a Table, c: &Cond, today: i64) -> Option<Check<'a>> {
     use FilterOp::*;
     let f = t.field(c.field)?;
@@ -657,7 +662,7 @@ mod tests {
             r.set(1, s(name));
             other.records.push(r);
         }
-        Base { tables: vec![t, other], next_id: 100 }
+        Base { tables: vec![t, other], ..Default::default() }
     }
 
     fn s(t: &str) -> Value { Value::Text(t.into()) }
@@ -1257,7 +1262,7 @@ mod tests {
         let mut rnd = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
         let rows: Vec<Vec<(FieldId, Value)>> = (0..100_000).map(|_| vec![
             (TEXT, s(&format!("Item {} of batch {}", rnd(50_000), rnd(100)))),
-            (STATUS, match rnd(4) { 0 => Value::Empty, k => sel(&[TODO + k as u32 - 1]) }),
+            (STATUS, match rnd(4) { 0 => Value::Empty, k => sel(&[TODO + k - 1]) }),
             (QTY, if rnd(20) == 0 { Value::Empty } else { n(rnd(1000) as f64) }),
             (DUE, Value::Date(ms(2026, 1, 1) + rnd(365) as i64 * DAY)),
         ]).collect();

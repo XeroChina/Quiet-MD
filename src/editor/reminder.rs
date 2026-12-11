@@ -2,7 +2,7 @@
 //! colour (red once past due, orange within a week, blue later). Hovering
 //! shows the full date; a click opens the editor: a calendar, 设置时间 and
 //! 提醒 (how early). Due reminders post a system notification (see
-//! `Workspace::check_reminders`). Times are unix ms, days local.
+//! `reminders`, `Workspace::due_reminders`). Times are unix ms, days local.
 
 use super::core::Pos;
 use super::overlays::{Probe, at};
@@ -11,9 +11,10 @@ use crate::model::InlineReminder;
 use crate::settings::{Lang, localized, translate};
 use crate::input::{TextField, TextFieldEvent};
 use crate::editor_theme::{Theme, c, craft};
-use crate::editor_ui::{ROW_RADIUS, icon, panel, popover};
+use crate::design::{Checkbox, Field, FieldSize, MenuItem, Popover, menu as dmenu};
 use gpui::{prelude::FluentBuilder, *};
 use std::{cell::Cell, rc::Rc, time::Duration};
+use crate::design::Pointer;
 
 pub const DAY: i64 = 86_400_000;
 const HOUR: i64 = 3_600_000;
@@ -47,12 +48,12 @@ const EVENING: (&str, i64) = ("当天 (18:00)", 18 * HOUR - DAY_END);
 const POPOVER_W: f32 = 314.;
 const CARD_W: f32 = 280.;
 const SELECT_W: f32 = 174.;
-/// Row pitch (26pt list rows, no gaps), the list's 5 + 5 padding, its height.
-const ITEM_H: f32 = crate::editor_ui::MENU_ROW_H;
-const LIST_PAD: f32 = 2. * crate::editor_ui::MENU_PAD_Y;
+/// Row pitch (menu rows, no gaps), the list's padding, its height.
+const ITEM_H: f32 = dmenu::ROW_H;
+const LIST_PAD: f32 = 2. * dmenu::PAD;
 const LIST_H: f32 = 240.;
-/// The selects: 30pt inputs.
-const SELECT_H: f32 = 30.;
+/// The selects: small fields.
+const SELECT_H: f32 = crate::design::G.field_sm_h;
 const SHOW_DELAY: Duration = Duration::from_millis(600);
 
 fn off() -> i64 {
@@ -131,6 +132,14 @@ pub enum Status {
     Later,
 }
 
+/// The next moment after `now` when a chip of `rs` reads or looks different: a day starts
+/// (今天 becomes 昨天), one falls due (red), or comes within a week (orange).
+pub fn next_change(rs: &[InlineReminder], now: i64) -> Option<i64> {
+    if rs.is_empty() { return None }
+    let midnight = day_start(now) + DAY;
+    rs.iter().flat_map(|r| [r.expire + 1, r.expire - 7 * DAY]).filter(|t| *t > now).chain([midnight]).min()
+}
+
 pub fn status(expire: i64, now: i64) -> Status {
     if now > expire {
         Status::Expired
@@ -143,11 +152,13 @@ pub fn status(expire: i64, now: i64) -> Status {
 
 /// Text and clock colours of a reminder due at `expire`.
 pub fn colors(expire: i64, now: i64) -> (Hsla, Hsla) {
-    match status(expire, now) {
+    // in the dark the vivid hues sit just under 4.5:1 on the page (red 4.4): lift them to read
+    let (text, clock) = match status(expire, now) {
         Status::Expired => (c(craft::R400), c(craft::R400)),
         Status::Soon => (c(craft::O400), c(craft::old::O500)),
         Status::Later => (c(craft::B600), Theme::primary()),
-    }
+    };
+    (crate::theme::lift(text, 4.5), crate::theme::lift(clock, 3.))
 }
 
 /// "HH:MM" of a time of day.
@@ -299,10 +310,16 @@ impl RmUi {
             f
         });
         let subs = vec![cx.subscribe_in(&time, window, |e: &mut Editor, _, ev: &TextFieldEvent, window, cx| e.on_reminder_time(ev, window, cx))];
+        // #497: asleep until a chip would change (`next_change`), looked at once a minute for chips
+        // added meanwhile; a page without reminders never redraws for them.
         let tick = cx.spawn(async |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(30)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                let now = crate::time::now_ms() as i64;
+                let Ok(next) = this.update(cx, |e, _| next_change(&e.core.reminders(), now)) else { break };
+                let wait = next.map_or(MINUTE, |t| (t - now).clamp(1000, MINUTE));
+                cx.background_executor().timer(Duration::from_millis(wait as u64)).await;
+                let due = next.is_some_and(|t| crate::time::now_ms() as i64 >= t);
+                if this.update(cx, |_, cx| if due { cx.notify() }).is_err() {
                     break;
                 }
             }
@@ -325,24 +342,6 @@ fn track(cell: &Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
     canvas(move |b, _, _| cell.set(Some(b)), |_, _, _, _| {}).absolute().inset_0()
 }
 
-/// The check box: rounded, a hairline rim open, accent with a white check on.
-fn checkbox(on: bool) -> Div {
-    div()
-        .size(px(16.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.))
-        .when(on, |d| d.bg(Theme::primary()).child(icon("check", 12., gpui::white())))
-        .when(!on, |d| d.border_1().border_color(Theme::todo_box()).bg(crate::theme::raised(gpui::white())))
-}
-
-/// `.reminder-popover-wrapper` box: the second-level panel (white,
-/// hairline, radius 12, the panel drop).
-fn shell() -> Div {
-    panel()
-}
 
 impl Editor {
     pub(super) fn reminder_open(&self) -> bool {
@@ -353,7 +352,7 @@ impl Editor {
     pub(super) fn open_reminder(&mut self, p: Pos, cx: &mut Context<Self>) {
         let Some(r) = self.core.reminder_at(p) else { return };
         if self.read_only {
-            return self.toast(crate::settings::text("当前为阅读模式，请切换为编辑模式后重试"), cx);
+            return self.read_only_toast(cx);
         }
         self.hide_button_card(cx);
         self.hide_link_card(cx);
@@ -368,6 +367,8 @@ impl Editor {
     }
 
     pub(super) fn insert_new_reminder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A Markdown file can't keep a reminder (⌘⌥W included).
+        if self.markdown { return; }
         if let Some(p) = self.core.insert_reminder(&default_reminder(now())) {
             self.changed(window, cx);
             self.open_reminder(p, cx);
@@ -391,7 +392,7 @@ impl Editor {
     fn apply_reminder(&mut self, f: impl FnOnce(&InlineReminder) -> InlineReminder, window: &mut Window, cx: &mut Context<Self>) {
         let Some(at_) = self.rm.panel.as_ref().map(|p| p.at) else { return };
         let Some(old) = self.core.reminder_at(at_) else {
-            self.toast(crate::settings::text("该提醒已被删除。"), cx);
+            self.toast(crate::settings::tr("该提醒已删除", "This reminder was deleted"), cx);
             return self.close_reminder(window, cx);
         };
         let r = f(&old);
@@ -502,7 +503,7 @@ impl Editor {
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                popover().w(px(CARD_W)).child(
+                Popover::new("rm-card-box").w(px(CARD_W)).child(
                     div().mx(px(16.)).h(px(40.)).flex().items_center().justify_center().text_size(px(13.)).line_height(px(20.)).child(reminder_label(r, crate::settings::tr("，", ", "))),
                 ),
             );
@@ -517,125 +518,31 @@ impl Editor {
         let rect = self.probed(Probe::Button(p.at))?;
         let now = now();
 
-        // Calendar, Sunday first.
+        // Calendar (`design::Calendar`, Sunday first)
         let (vy, vm) = p.month;
-        let first = crate::time::days_from_civil(vy, vm, 1);
-        let start = first - i64::from((crate::time::weekday(vy, vm, 1) + 1) % 7);
-        let today = day_of(now);
-        let picked = day_of(r.expire);
-        let nav = |key: &'static str, name: &'static str, delta: i64| {
-            div()
-                .id(key)
-                .size(px(24.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(ROW_RADIUS))
-                .cursor_pointer()
-                .hover(|s| s.bg(Theme::fill_hover_strong()))
-                .child(icon(name, 16., Theme::icon()))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |e, _, _, cx| {
-                        if let Some(p) = &mut e.rm.panel {
-                            let k = p.month.0 * 12 + i64::from(p.month.1) - 1 + delta;
-                            p.month = (k.div_euclid(12), k.rem_euclid(12) as u32 + 1);
-                        }
-                        cx.notify();
-                    }),
-                )
-        };
-        let header = div()
-            .pl(px(8.))
-            .pb(px(10.))
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(div().text_size(px(13.)).line_height(px(22.)).font_weight(FontWeight::SEMIBOLD).child(crate::localized_format!("{vy}年 {vm}月", "{vy}-{vm:02}")))
-            .child(div().flex().gap(px(4.)).child(nav("rm-prev", "chevron-left", -1)).child(nav("rm-next", "chevron-right", 1)));
-        let mut weeks_row = div().mb(px(4.)).flex().justify_between();
-        for w in [crate::settings::text("日"), crate::settings::text("一"), crate::settings::text("二"), crate::settings::text("三"), crate::settings::text("四"), crate::settings::text("五"), crate::settings::text("六")] {
-            weeks_row = weeks_row.child(div().size(px(32.)).flex().items_center().justify_center().text_size(px(12.)).text_color(Theme::text_placeholder()).child(w));
-        }
-        let mut body = div().h(px(248.)).flex().flex_col().justify_between().child(weeks_row);
-        for row in 0..6 {
-            let mut el = div().flex().justify_between();
-            for col in 0..7 {
-                let day = start + row * 7 + col;
-                let (y, m, d) = super::countdown::from_days(day);
-                let sel = day == picked;
-                let is_today = day == today;
-                // Day cells: radius 8; the chosen day on the accent, today in
-                // accent semibold, a grey hover.
-                el = el.child(
-                    div()
-                        .id(("rm-day", day as usize))
-                        .size(px(32.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(8.))
-                        .text_size(px(13.))
-                        .cursor_pointer()
-                        .text_color(if sel {
-                            gpui::white()
-                        } else if is_today {
-                            Theme::primary()
-                        } else if (y, m) == (vy, vm) {
-                            Theme::text()
-                        } else {
-                            Theme::text_placeholder()
-                        })
-                        .when(sel, |s| s.bg(Theme::primary()).font_weight(FontWeight::SEMIBOLD))
-                        .when(is_today && !sel, |s| s.font_weight(FontWeight::SEMIBOLD))
-                        .when(!sel, |s| s.hover(|s| s.bg(Theme::fill_hover())))
-                        .child(d.to_string())
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |e, _, window, cx| {
-                                if let Some(p) = &mut e.rm.panel {
-                                    p.month = (y, m);
-                                    p.drop = None;
-                                }
-                                e.apply_reminder(|r| on_day(r, day), window, cx);
-                            }),
-                        ),
-                );
-            }
-            body = body.child(el);
-        }
-        let calendar = div().mt(px(12.)).px(px(10.)).child(div().p(px(16.)).child(header).child(body));
+        let ent = cx.entity();
+        let cal = crate::design::Calendar::new("rm-cal", vy, vm).selected(Some(super::countdown::from_days(day_of(r.expire))))
+            .on_month({ let ent = ent.clone(); move |y, m, _, cx| ent.update(cx, |e, cx| { if let Some(p) = &mut e.rm.panel { p.month = (y, m) } cx.notify() }) })
+            .on_pick(move |(y, m, d), window, cx| ent.update(cx, |e, cx| {
+                if let Some(p) = &mut e.rm.panel { p.month = (y, m); p.drop = None; }
+                let day = crate::time::days_from_civil(y, m, d);
+                e.apply_reminder(|r| on_day(r, day), window, cx);
+            }));
+        let calendar = div().mt(px(8.)).flex().justify_center().child(cal);
 
         // 设置时间 / 提醒
         let timed = !r.whole_day;
         let check_row = |key: &'static str, on: bool, label: &'static str| {
-            div().id(key).h(px(22.)).mb(px(8.)).flex().items_center().cursor_pointer().child(checkbox(on).mr(px(8.))).child(div().line_height(px(22.)).child(label))
+            div().id(key).h(px(22.)).mb(px(8.)).flex().items_center().cursor_control().child(Checkbox::new(on).mr(px(8.))).child(div().line_height(px(22.)).child(label))
         };
         let open = p.drop;
-        // The input: 30 tall, radius 9, white, hairline; the accent while open.
-        let select = |ix: usize, active: bool| {
-            div()
-                .relative()
-                .w(px(SELECT_W))
-                .h(px(SELECT_H))
-                .pl(px(10.))
-                .pr(px(8.))
-                .flex()
-                .items_center()
-                .rounded(px(9.))
-                .border_1()
-                .border_color(if active { Theme::primary() } else { Theme::line_border() })
-                .bg(crate::theme::raised(Theme::bg_body()))
-                .cursor_pointer()
-                .when(!active, |d| d.hover(|s| s.border_color(crate::editor_theme::ca(craft::N1000, 0.16))))
-                .child(track(&self.rm.selects[ix]))
+        // The selects: small select fields, focused while open.
+        let select = |id: &'static str, ix: usize, active: bool| {
+            Field::select(id).sized(FieldSize::Sm).open(active).relative().w(px(SELECT_W)).child(track(&self.rm.selects[ix]))
         };
-        let chevron = || div().ml(px(8.)).flex_none().child(icon("chevron-down", 12., Theme::icon()));
         let time_focused = self.rm.time.read(cx).is_focused(window);
-        let time_select = select(0, open == Some(Drop::Time) || time_focused)
-            .id("rm-time")
+        let time_select = select("rm-time", 0, open == Some(Drop::Time) || time_focused)
             .child(div().flex_1().min_w_0().child(self.rm.time.clone()))
-            .child(chevron())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|e, _, window, cx| {
@@ -644,10 +551,8 @@ impl Editor {
                 }),
             );
         let jet = r.notify - r.expire;
-        let jet_select = select(1, open == Some(Drop::Jet))
-            .id("rm-jet")
-            .child(div().flex_1().min_w_0().overflow_hidden().text_size(px(13.)).line_height(px(20.)).child(jet_label(r.whole_day, jet)))
-            .child(chevron())
+        let jet_select = select("rm-jet", 1, open == Some(Drop::Jet))
+            .child(div().flex_1().min_w_0().overflow_hidden().child(jet_label(r.whole_day, jet)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|e, _, window, cx| {
@@ -717,7 +622,7 @@ impl Editor {
                     e.close_reminder(window, cx);
                 }
             }))
-            .child(shell().w(px(POPOVER_W)).child(calendar).child(options));
+            .child(Popover::new("rm-panel").w(px(POPOVER_W)).child(calendar).child(options));
         let h = 5. + 12. + 32. + 32. + 248. + 1. + 20. + 30. + 16. + 30. + 24. + 10. + if timed { SELECT_H } else { 0. } + if notify { SELECT_H } else { 0. };
         let vh = f32::from(window.viewport_size().height);
         let view_top = f32::from(self.list.viewport_bounds().top());
@@ -740,27 +645,16 @@ impl Editor {
             Drop::Time => time_slots(set_time).into_iter().map(|t| (slot_label(t), t, t == set_time)).collect(),
             Drop::Jet => jet_lags(r.whole_day, jet).into_iter().map(|(l, v)| (l.to_string(), v, v == jet)).collect(),
         };
-        let mut col = div().id(("rm-list", ix)).max_h(px(LIST_H)).py(px(LIST_PAD / 2.)).overflow_y_scroll().when(d == Drop::Time, |d| d.track_scroll(&self.rm.list));
+        // the shared scrollbar in its own lane beside the menu rows (their 4 from the side)
+        let (key, handle) = if d == Drop::Time { ("rm-list-time", self.rm.list.clone()) } else { ("rm-list-jet", crate::design::scroll::handle("rm-list-jet")) };
+        let mut col = crate::design::scroll::make_room(div().id(("rm-list", ix)).max_h(px(LIST_H)).py(px(LIST_PAD / 2.)).overflow_y_scroll().track_scroll(&handle), key, dmenu::PAD);
         let n = items.len();
-        // List rows: 32 tall, 13pt, grey hover; the current choice
-        // in the accent on its tint.
+        // List rows: menu rows, the current choice checked.
         for (i, (label, v, on)) in items.into_iter().enumerate() {
             col = col.child(
-                div()
-                    .id(("rm-opt", i))
-                    .flex_none()
-                    .mx(px(5.))
-                    .h(px(ITEM_H))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(ROW_RADIUS))
-                    .line_height(px(20.))
-                    .text_size(px(13.))
-                    .cursor_pointer()
-                    .when(on, |s| s.bg(Theme::fill_turninto_active()).text_color(Theme::primary()))
-                    .when(!on, |s| s.hover(|s| s.bg(Theme::fill_hover())))
-                    .child(label)
+                MenuItem::new(("rm-opt", i))
+                    .label(label)
+                    .checked(on)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |e, _, window, cx| {
@@ -778,11 +672,12 @@ impl Editor {
             );
         }
         let w = f32::from(a.size.width).max(166.);
-        let h = (n as f32 * ITEM_H + LIST_PAD).min(LIST_H) + 2.;
+        let h = (n as f32 * ITEM_H + LIST_PAD).min(LIST_H);
         let vh = f32::from(window.viewport_size().height);
         let below = f32::from(a.bottom()) + 4.;
         let y = if below + h > vh - 8. { f32::from(a.top()) - 4. - h } else { below };
-        let list = super::countdown::list_box().w(px(w)).occlude().child(col).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let col = col.child(crate::design::scroll::bar(key, &handle, crate::design::geo().menu_r));
+        let list = super::countdown::list_box(("rm-list-box", ix)).w(px(w)).child(col).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         vec![deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(a.left(), px(y))).child(list)).with_priority(3).into_any_element()]
     }
 }
@@ -865,6 +760,26 @@ mod tests {
         assert_eq!(time_string_for(t(2026, 10, 27, 9, 0), false, now, Lang::Ar), "الثلاثاء القادم");
         assert_eq!(time_string_for(t(2026, 11, 3, 9, 0), false, now, Lang::Ar), "3/11");
         assert_eq!(time_string_for(t(2027, 1, 3, 9, 0), true, now, Lang::Ar), "3/1/2027 09:00");
+    }
+
+    #[test]
+    fn traditional_chinese_chip_text() {
+        let now = t(2026, 10, 22, 10, 0);
+        assert_eq!(time_string_for(t(2026, 10, 23, 0, 0), false, now, Lang::ZhTw), "明天");
+        assert_eq!(time_string_for(t(2026, 10, 25, 9, 0), false, now, Lang::ZhTw), "本週日");
+        assert_eq!(time_string_for(t(2026, 10, 27, 9, 0), false, now, Lang::ZhTw), "下週二");
+        assert_eq!(time_string_for(t(2026, 11, 3, 9, 0), false, now, Lang::ZhTw), "11月3日");
+        assert_eq!(time_string_for(t(2027, 1, 3, 9, 0), true, now, Lang::ZhTw), "2027年1月3日 09:00");
+    }
+
+    #[test]
+    fn turkish_chip_text() {
+        let now = t(2026, 10, 22, 10, 0);
+        assert_eq!(time_string_for(t(2026, 10, 23, 0, 0), false, now, Lang::Tr), "Yarın");
+        assert_eq!(time_string_for(t(2026, 10, 25, 9, 0), false, now, Lang::Tr), "Bu Pazar");
+        assert_eq!(time_string_for(t(2026, 10, 27, 9, 0), false, now, Lang::Tr), "Gelecek Salı");
+        assert_eq!(time_string_for(t(2026, 11, 3, 9, 0), false, now, Lang::Tr), "3.11");
+        assert_eq!(time_string_for(t(2027, 1, 3, 9, 0), true, now, Lang::Tr), "3.1.2027 09:00");
     }
 
     #[test]

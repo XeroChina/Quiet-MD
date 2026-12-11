@@ -33,13 +33,16 @@ struct FontInfo {
     font_collection: IDWriteFontCollection1,
 }
 
-pub(crate) struct DirectWriteTextSystem {
+/// quiet.md: public for the app's tests that shape with DirectWrite (src/emoji_style.rs).
+pub struct DirectWriteTextSystem {
     components: DirectWriteComponents,
     state: RwLock<DirectWriteState>,
 }
 
 struct DirectWriteComponents {
     locale: HSTRING,
+    // quiet.md: the locale text formats are made with (`cjk_text_locale`).
+    text_locale: HSTRING,
     factory: IDWriteFactory5,
     in_memory_loader: IDWriteInMemoryFontFileLoader,
     builder: IDWriteFontSetBuilder1,
@@ -68,7 +71,12 @@ struct DirectWriteState {
 }
 
 impl DirectWriteTextSystem {
-    pub(crate) fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
+        Self::with_text_locale(None)
+    }
+
+    /// quiet.md: `text_locale` overrides the one `cjk_text_locale` picks (tests).
+    fn with_text_locale(text_locale: Option<&str>) -> Result<Self> {
         let factory: IDWriteFactory5 = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         // The `IDWriteInMemoryFontFileLoader` here is supported starting from
         // Windows 10 Creators Update, which consequently requires the entire
@@ -79,12 +87,16 @@ impl DirectWriteTextSystem {
         let mut locale = [0u16; LOCALE_NAME_MAX_LENGTH as usize];
         unsafe { GetUserDefaultLocaleName(&mut locale) };
         let locale = HSTRING::from_wide(&locale);
+        let text_locale = HSTRING::from(text_locale.map(str::to_string).unwrap_or_else(|| {
+            cjk_text_locale(locale.to_string_lossy().trim_end_matches('\0'), &user_languages())
+        }));
         let text_renderer = TextRendererWrapper::new(locale.clone());
 
         let system_subpixel_rendering = get_system_subpixel_rendering();
         let system_ui_font_name = get_system_ui_font_name();
         let components = DirectWriteComponents {
             locale,
+            text_locale,
             factory,
             in_memory_loader,
             builder,
@@ -316,16 +328,14 @@ impl DirectWriteState {
             let font_set = &system_font_collection.GetFontSet()?;
             let mut unicode_ranges = Vec::new();
             for family_name in fallback_list {
-                let family_name = HSTRING::from(family_name);
-                let Some(fonts) = font_set
-                    .GetMatchingFonts(
-                        &family_name,
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                    )
-                    .log_err()
-                else {
+                // quiet.md: by any of the family's names (`matching_fonts`).
+                let Some((fonts, family_name)) = matching_fonts(
+                    system_font_collection,
+                    font_set,
+                    family_name,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                ) else {
                     continue;
                 };
                 let Ok(font_face) = fonts.GetFontFaceReference(0) else {
@@ -389,22 +399,26 @@ impl DirectWriteState {
             gpui::font_name_with_fallbacks_shared(&family, &system_ui_font_name)
         };
         let fontset = unsafe { collection.GetFontSet().log_err()? };
-        let font_family_h = HSTRING::from(family.as_str());
-        let font = unsafe {
-            fontset
-                .GetMatchingFonts(
-                    &font_family_h,
-                    font_weight_to_dwrite(weight),
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    font_style_to_dwrite(style),
-                )
-                .log_err()?
+        // quiet.md: by any of the family's names (`matching_fonts`).
+        let (font, font_family_h) = unsafe {
+            matching_fonts(collection, &fontset, family.as_str(), font_weight_to_dwrite(weight), font_style_to_dwrite(style))?
         };
         let total_number = unsafe { font.GetFontCount() };
         for index in 0..total_number {
             let res = maybe!({
                 let font_face_ref = unsafe { font.GetFontFaceReference(index).log_err()? };
                 let font_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
+                // quiet.md: synthetic bold for bold text in a family whose heaviest face is well
+                // short of it (霞鹜文楷 stops at Medium; 小赖, 朱雀仿宋 have only a Regular), as
+                // the macOS side does (gpui_apple `embolden`) and Word and browsers do.
+                let font_face = unsafe {
+                    let sims = font_face.GetSimulations();
+                    if weight.0 >= font_face.GetWeight().0 as f32 + 150. && (sims.0 & DWRITE_FONT_SIMULATIONS_BOLD.0) == 0 {
+                        font_face_ref.CreateFontFaceWithSimulations(DWRITE_FONT_SIMULATIONS(sims.0 | DWRITE_FONT_SIMULATIONS_BOLD.0)).log_err().unwrap_or(font_face)
+                    } else {
+                        font_face
+                    }
+                };
                 let direct_write_features =
                     unsafe { Self::generate_font_features(factory, features).log_err()? };
                 let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
@@ -528,7 +542,7 @@ impl DirectWriteState {
                         font_info.font_face.GetStyle(),
                         DWRITE_FONT_STRETCH_NORMAL,
                         font_size.as_f32(),
-                        &components.locale,
+                        &components.text_locale,
                     )?
                     .cast()?;
                 if let Some(ref fallbacks) = font_info.fallbacks {
@@ -591,6 +605,20 @@ impl DirectWriteState {
                 break_ligatures = !break_ligatures;
             }
 
+            // quiet.md: a line that opens with a right-to-left letter reads right
+            // to left, so neutral characters and embedded left-to-right words
+            // take their places as on macOS (CoreText picks the paragraph
+            // direction from the text). A finite width keeps the run origins
+            // DirectWrite reports within the line.
+            let rtl_paragraph = text.chars().find(|c| c.is_alphabetic()).is_some_and(is_rtl_char);
+            if rtl_paragraph {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                text_layout.GetMetrics(&mut metrics)?;
+                text_layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                text_layout.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+                text_layout.SetMaxWidth(metrics.widthIncludingTrailingWhitespace)?;
+            }
+
             let mut runs = Vec::new();
             let mut renderer_context = RendererContext {
                 text_system: self,
@@ -599,6 +627,7 @@ impl DirectWriteState {
                 runs: &mut runs,
                 layout: &text_layout,
                 width: 0.0,
+                rtl_paragraph,
             };
             text_layout.Draw(
                 Some((&raw mut renderer_context).cast::<c_void>().cast_const()),
@@ -607,6 +636,13 @@ impl DirectWriteState {
                 0.0,
             )?;
             let width = px(renderer_context.width);
+            if rtl_paragraph {
+                // quiet.md: runs left to right, as CoreText returns them.
+                runs.sort_by(|a, b| {
+                    let x = |r: &ShapedRun| r.glyphs.first().map_or(0., |g| g.position.x.as_f32());
+                    x(a).total_cmp(&x(b))
+                });
+            }
 
             Ok(LineLayout {
                 font_size,
@@ -1211,6 +1247,24 @@ struct RendererContext<'t, 'a, 'b> {
     runs: &'b mut Vec<ShapedRun>,
     layout: &'b IDWriteTextLayout,
     width: f32,
+    /// quiet.md: the line reads right to left; run origins come from DirectWrite.
+    rtl_paragraph: bool,
+}
+
+/// quiet.md: characters of right-to-left scripts (Hebrew, Arabic, Syriac,
+/// Thaana, N'Ko and their presentation forms), as in `gpui::line_layout`.
+fn is_rtl_char(c: char) -> bool {
+    matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
+}
+
+/// The run reads right to left: its first letter is from such a script.
+/// DirectWrite's bidi level is odd for these runs, except when it stays even
+/// and the run is then drawn left to right (#507).
+fn units_are_rtl(units: &[u16]) -> bool {
+    char::decode_utf16(units.iter().copied())
+        .filter_map(Result::ok)
+        .find(|c| c.is_alphabetic())
+        .is_some_and(is_rtl_char)
 }
 
 #[derive(Debug)]
@@ -1309,7 +1363,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
     fn DrawGlyphRun(
         &self,
         clientdrawingcontext: *const ::core::ffi::c_void,
-        _baselineoriginx: f32,
+        baselineoriginx: f32,
         _baselineoriginy: f32,
         _measuringmode: DWRITE_MEASURING_MODE,
         glyphrun: *const DWRITE_GLYPH_RUN,
@@ -1439,6 +1493,47 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 )?
             };
 
+            // quiet.md: a right-to-left run lists its glyphs in reading order.
+            // Draw them from its right edge so the first letter sits on the
+            // right, as CoreText does. An even bidi level still leaves that
+            // run in reading order drawn to the right (#507, Arabic words
+            // came out reversed); the letters themselves mark the run.
+            let text_rtl = {
+                let n = desc.stringLength as usize;
+                if n == 0 {
+                    false
+                } else {
+                    let units = unsafe {
+                        slice_from_nullable(
+                            desc.string.as_ptr(),
+                            n,
+                            "DirectWrite returned a null run string",
+                        )?
+                    };
+                    units_are_rtl(units)
+                }
+            };
+            let rtl_run = glyphrun.bidiLevel % 2 == 1 || text_rtl;
+            let run_width: f32 = if rtl_run {
+                glyph_advances.iter().map(|a| a.abs()).sum()
+            } else {
+                glyph_advances.iter().sum()
+            };
+            // DirectWrite draws the runs in reading order, each from its origin:
+            // an odd level's is its right edge, an even level's its left. Placed
+            // one after another instead, the words of a line split into runs (a
+            // fallback face, a size nudged per run) came out in reading order
+            // from the left (#597). Left-to-right text outside any embedding
+            // keeps the running pen (tabs are measured there).
+            let odd = glyphrun.bidiLevel % 2 == 1;
+            let run_left = if odd {
+                baselineoriginx - run_width
+            } else if rtl_run || context.rtl_paragraph || glyphrun.bidiLevel > 0 {
+                baselineoriginx
+            } else {
+                context.width
+            };
+            let mut pen = if rtl_run { run_left + run_width } else { run_left };
             let cluster_analyzer = ClusterAnalyzer::new(cluster_map, glyph_count);
             let mut utf16_idx = desc.textPosition as usize;
             let mut glyph_idx = 0;
@@ -1455,19 +1550,35 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     let is_emoji =
                         color_font && is_color_glyph(font_face, id, &context.components.factory);
                     let this_glyph_idx = glyph_idx + cluster_glyph_idx;
+                    let offset = glyph_offsets[this_glyph_idx].advanceOffset;
+                    let x = if rtl_run {
+                        pen -= glyph_advances[this_glyph_idx].abs();
+                        pen - offset
+                    } else {
+                        let x = pen + offset;
+                        pen += glyph_advances[this_glyph_idx];
+                        x
+                    };
                     glyphs.push(ShapedGlyph {
                         id,
                         position: point(
-                            px(context.width + glyph_offsets[this_glyph_idx].advanceOffset),
+                            px(x),
                             px(-glyph_offsets[this_glyph_idx].ascenderOffset),
                         ),
                         index: context.index_converter.utf8_ix,
                         is_emoji,
                     });
-                    context.width += glyph_advances[this_glyph_idx];
                 }
                 glyph_idx += cluster_glyph_count;
             }
+            if rtl_run {
+                glyphs.reverse();
+            }
+            context.width = if rtl_run || context.rtl_paragraph || glyphrun.bidiLevel > 0 {
+                context.width.max(run_left + run_width)
+            } else {
+                pen
+            };
             context.runs.push(ShapedRun { font_id, glyphs });
         }
         Ok(())
@@ -1634,10 +1745,14 @@ fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<F
     let family_name = get_name(localized_family_name, locale).log_err()?;
     let weight = unsafe { font_face.GetWeight() };
     let style = unsafe { font_face.GetStyle() };
+    // quiet.md: a face DirectWrite emboldened (bold text in a family with no bold face) is
+    // bold, so the face found for it is emboldened too (`make_font_from_font_collection`).
+    let bold = unsafe { font_face.GetSimulations().0 & DWRITE_FONT_SIMULATIONS_BOLD.0 != 0 };
+    let weight = font_weight_from_dwrite(weight);
     Some(Font {
         family: family_name.into(),
         features: FontFeatures::default(),
-        weight: font_weight_from_dwrite(weight),
+        weight: if bold { FontWeight(weight.0.max(FontWeight::BOLD.0)) } else { weight },
         style: font_style_from_dwrite(style),
         fallbacks: None,
     })
@@ -1705,6 +1820,141 @@ const fn make_direct_write_tag(tag_name: &str) -> DWRITE_FONT_FEATURE_TAG {
 }
 
 #[inline]
+/// quiet.md: the fonts of `family` in `fontset`, and the name that found
+/// them. A font set matches a family by its name in this system's language
+/// only, so on a Chinese Windows "Microsoft YaHei" finds nothing (微软雅黑
+/// does), and a family saved on an English system or a Mac would quietly be
+/// lost: when the name finds nothing, the family's names in its other
+/// languages are tried.
+unsafe fn matching_fonts(
+    collection: &IDWriteFontCollection1,
+    fontset: &IDWriteFontSet,
+    family: &str,
+    weight: DWRITE_FONT_WEIGHT,
+    style: DWRITE_FONT_STYLE,
+) -> Option<(IDWriteFontSet, HSTRING)> {
+    let find = |name: &HSTRING| unsafe {
+        fontset
+            .GetMatchingFonts(name, weight, DWRITE_FONT_STRETCH_NORMAL, style)
+            .ok()
+            .filter(|fonts| fonts.GetFontCount() > 0)
+    };
+    let name = HSTRING::from(family);
+    if let Some(fonts) = find(&name) {
+        return Some((fonts, name));
+    }
+    unsafe { family_names(collection, family) }
+        .into_iter()
+        .map(|other| HSTRING::from(other.as_str()))
+        .find_map(|other| find(&other).map(|fonts| (fonts, other)))
+}
+
+/// quiet.md: the other names, in every language, of the family one of whose
+/// names is `family` (`other_names`): the collection's own lookup first,
+/// else every family's names.
+unsafe fn family_names(collection: &IDWriteFontCollection1, family: &str) -> Vec<String> {
+    let names_of = |family: IDWriteFontFamily1| unsafe { family.GetFamilyNames().ok().map(|n| all_names(&n)).unwrap_or_default() };
+    let mut index = 0u32;
+    let mut exists = BOOL(0);
+    let found = unsafe { collection.FindFamilyName(&HSTRING::from(family), &mut index, &mut exists) }.is_ok() && exists.as_bool();
+    if found && let Ok(f) = unsafe { collection.GetFontFamily(index) } {
+        return other_names(family, [names_of(f)]);
+    }
+    let count = unsafe { collection.GetFontFamilyCount() };
+    other_names(family, (0..count).filter_map(|i| unsafe { collection.GetFontFamily(i) }.ok()).map(names_of))
+}
+
+/// quiet.md: every name in `names`, whatever its language.
+unsafe fn all_names(names: &IDWriteLocalizedStrings) -> Vec<String> {
+    (0..unsafe { names.GetCount() })
+        .filter_map(|i| {
+            let len = unsafe { names.GetStringLength(i) }.ok()? as usize;
+            let mut buf = vec![0u16; len + 1];
+            unsafe { names.GetString(i, &mut buf) }.ok()?;
+            Some(String::from_utf16_lossy(&buf[..len]))
+        })
+        .collect()
+}
+
+/// quiet.md: of the families' names (each family's in all its languages),
+/// those of the first family `family` is one of, ignoring case, other than
+/// `family` itself and each once: what to look for when `family` finds nothing.
+fn other_names(family: &str, families: impl IntoIterator<Item = Vec<String>>) -> Vec<String> {
+    let low = family.to_lowercase();
+    let Some(names) = families.into_iter().find(|names| names.iter().any(|n| n.to_lowercase() == low)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for n in names {
+        let l = n.to_lowercase();
+        if l != low && !out.iter().any(|o| o.to_lowercase() == l) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// quiet.md: the locale DirectWrite lays text out in, which decides the face
+/// its system fallback draws Han characters with (#529). The user's regional
+/// format alone is not enough: on an English Windows it is en-US, and Han
+/// fell to a face with Japanese or Traditional forms, so Simplified Chinese
+/// read wrong in the editor and the sidebar. Keep a Chinese, Japanese or
+/// Korean format; else take the first such language from the user's language
+/// list (Settings › Time & language, display and input languages); else
+/// Simplified Chinese, as Chromium draws Han without a language. Latin, Arabic
+/// and other scripts shape and fall back the same in any of these locales.
+fn cjk_text_locale(format: &str, languages: &[String]) -> String {
+    let cjk = |tag: &str| matches!(tag.split(['-', '_']).next().map(str::to_ascii_lowercase).as_deref(), Some("zh" | "ja" | "ko"));
+    if cjk(format) { return format.to_string() }
+    languages.iter().find(|l| cjk(l)).cloned().unwrap_or_else(|| "zh-CN".into())
+}
+
+/// The user's language list, in its order (`HKCU\Control Panel\International\User Profile`).
+fn user_languages() -> Vec<String> {
+    windows_registry::CURRENT_USER
+        .open(r"Control Panel\International\User Profile")
+        .and_then(|k| k.get_multi_string("Languages"))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod cjk_locale_tests {
+    use super::cjk_text_locale;
+
+    fn s(v: &[&str]) -> Vec<String> { v.iter().map(|x| x.to_string()).collect() }
+
+    #[test]
+    fn han_is_laid_out_in_a_chinese_japanese_or_korean_locale() {
+        assert_eq!(cjk_text_locale("zh-CN", &[]), "zh-CN");
+        assert_eq!(cjk_text_locale("ja-JP", &s(&["en-US"])), "ja-JP", "the format wins");
+        assert_eq!(cjk_text_locale("zh-TW", &[]), "zh-TW");
+        assert_eq!(cjk_text_locale("en-US", &[]), "zh-CN", "no CJK language: Simplified (#529)");
+        assert_eq!(cjk_text_locale("en-US", &s(&["en-US", "fr-FR"])), "zh-CN");
+        assert_eq!(cjk_text_locale("en-US", &s(&["en-US", "zh-Hans-CN"])), "zh-Hans-CN");
+        assert_eq!(cjk_text_locale("en-GB", &s(&["en-GB", "ja", "zh-Hans-CN"])), "ja", "the first in the list");
+        assert_eq!(cjk_text_locale("de-DE", &s(&["ko-KR"])), "ko-KR");
+    }
+}
+
+#[cfg(test)]
+mod family_name_tests {
+    use super::other_names;
+
+    fn s(v: &[&str]) -> Vec<String> { v.iter().map(|x| x.to_string()).collect() }
+
+    #[test]
+    fn a_family_is_found_by_its_name_in_any_language() {
+        let families = || vec![s(&["Segoe UI"]), s(&["微软雅黑", "Microsoft YaHei"]), s(&["宋体", "SimSun"])];
+        assert_eq!(other_names("Microsoft YaHei", families()), s(&["微软雅黑"]));
+        assert_eq!(other_names("microsoft yahei", families()), s(&["微软雅黑"]), "any case");
+        assert_eq!(other_names("宋体", families()), s(&["SimSun"]));
+        assert!(other_names("Segoe UI", families()).is_empty(), "one name: nothing else to try");
+        assert!(other_names("PingFang SC", families()).is_empty(), "not installed");
+        // Each other name once, the asked one never.
+        assert_eq!(other_names("MS Gothic", [s(&["ＭＳ ゴシック", "MS Gothic", "ms gothic", "ＭＳ ゴシック"])]), s(&["ＭＳ ゴシック"]));
+    }
+}
+
 fn get_name(string: IDWriteLocalizedStrings, locale: &HSTRING) -> Result<String> {
     let mut locale_name_index = 0u32;
     let mut exists = BOOL(0);
@@ -1816,12 +2066,86 @@ fn is_line_separator(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::DirectWriteTextSystem;
+    use super::{units_are_rtl, DirectWriteTextSystem};
     use crate::direct_write::ClusterAnalyzer;
     use anyhow::Result;
     use gpui::{Font, FontWeight, PlatformTextSystem, TextRun, TextSystem, WindowTextSystem, px};
     use std::sync::Arc;
     use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
+
+    #[test]
+    fn arabic_run_places_its_first_letter_on_the_right() {
+        let arabic: Vec<u16> = "تجربة".encode_utf16().collect();
+        assert!(units_are_rtl(&arabic));
+        assert!(!units_are_rtl(&"Hello".encode_utf16().collect::<Vec<_>>()));
+        assert!(!units_are_rtl(&"0.2.0".encode_utf16().collect::<Vec<_>>()));
+    }
+
+    /// quiet.md (#597): the words of a right-to-left title keep their order,
+    /// whether a line is one run or several (a fallback face per word, a size
+    /// nudged per run): the first word read sits on the right.
+    #[test]
+    fn rtl_words_keep_their_order() -> Result<()> {
+        use gpui::FontRun;
+        let ts = DirectWriteTextSystem::new()?;
+        // Mean x of the glyphs of each word, by its byte range.
+        let xs = |family: &str, text: &str, cuts: &[usize], words: &[&str]| -> Result<Vec<f32>> {
+            let font_id = ts.font_id(&Font { family: family.to_string().into(), ..Default::default() })?;
+            let mut ends: Vec<usize> = cuts.to_vec();
+            ends.push(text.len());
+            let mut at = 0;
+            let runs: Vec<FontRun> = ends.iter().map(|&e| { let r = FontRun { len: e - at, font_id }; at = e; r }).collect();
+            let layout = ts.layout_line(text, px(14.), &runs);
+            Ok(words.iter().map(|w| {
+                let start = text.find(w).unwrap();
+                let xs: Vec<f32> = layout.runs.iter().flat_map(|r| r.glyphs.iter())
+                    .filter(|g| (start..start + w.len()).contains(&g.index)).map(|g| g.position.x.as_f32()).collect();
+                xs.iter().sum::<f32>() / xs.len().max(1) as f32
+            }).collect())
+        };
+        let cuts_at_spaces = |t: &str| -> Vec<usize> { t.char_indices().filter(|(_, c)| *c == ' ').flat_map(|(i, _)| [i, i + 1]).collect() };
+        // (text, words from left to right on screen)
+        let cases: [(&str, [&str; 2]); 5] = [
+            ("الاولى الثانية", ["الثانية", "الاولى"]),
+            ("שלום עולם", ["עולם", "שלום"]),
+            ("笔记 الاولى الثانية", ["笔记", "الثانية"]),
+            ("笔记 الاولى الثانية", ["الثانية", "الاولى"]),
+            ("الاولى 笔记", ["笔记", "الاولى"]),
+        ];
+        let mut bad = vec![];
+        for family in ["Segoe UI", "Microsoft YaHei UI", "Consolas"] {
+            for (text, words) in cases {
+                for cuts in [vec![], cuts_at_spaces(text)] {
+                    let x = xs(family, text, &cuts, &words)?;
+                    eprintln!("{family} {text:?} cuts {cuts:?}: {:?} {x:?}", words);
+                    if x[0] >= x[1] { bad.push(format!("{family} {text:?} cuts {cuts:?}: {words:?} at {x:?}")); }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+        Ok(())
+    }
+
+    /// quiet.md (#529): on an English Windows Han falls back to a Simplified
+    /// Chinese face, not to one with Japanese or Traditional forms.
+    #[test]
+    fn han_falls_back_to_a_simplified_chinese_face() -> Result<()> {
+        use gpui::FontRun;
+        let family_of = |locale: &str| -> Result<String> {
+            let ts = DirectWriteTextSystem::with_text_locale(Some(locale))?;
+            let font_id = ts.font_id(&Font { family: "Segoe UI".into(), ..Default::default() })?;
+            let text = "骨直关";
+            let layout = ts.layout_line(text, px(16.), &[FontRun { len: text.len(), font_id }]);
+            let state = ts.state.read();
+            Ok(layout.runs.iter().map(|r| state.fonts[r.font_id.0].font_family_h.to_string()).collect::<Vec<_>>().join(","))
+        };
+        let english = super::cjk_text_locale("en-US", &[]);
+        let family = family_of(&english)?;
+        eprintln!("Han in Segoe UI: {english} {family}; en-US {}; ja-JP {}", family_of("en-US")?, family_of("ja-JP")?);
+        // Measured on Windows 11 (2026-12-03): zh-CN Microsoft YaHei UI; en-US and ja-JP Yu Gothic UI.
+        assert!(family.starts_with("Microsoft YaHei") || family.starts_with("微软雅黑"), "{english}: {family}");
+        Ok(())
+    }
 
     #[test]
     fn tabs_preserve_native_advances_and_cursor() -> Result<()> {
@@ -1863,9 +2187,7 @@ mod tests {
                     "a\tb\tc",
                     "é\t𐐀\tz",
                     "a \tb  ",
-                    "אב",
-                    "aאבb",
-                    "a\tאב\tb",
+                    // (right-to-left words lie in visual order: rtl_words_keep_their_order)
                 ] {
                     let mut native_metrics = DWRITE_TEXT_METRICS::default();
                     unsafe {

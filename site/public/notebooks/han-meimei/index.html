@@ -92,7 +92,7 @@
   /* A macOS window (Tahoe), measured from a real one: continuous corners
      23pt long (about a 16pt circle), 14pt
      traffic lights at 23pt spacing, centred 23.75pt down. The app inside is
-     the real Quiet.md (/demo/), which leaves the lights' 92pt free. */
+     the real Quiet (/demo/), which leaves the lights' 92pt free. */
   .stage { display: flex; flex-direction: column; align-items: center; padding: clamp(28px, 5vh, 56px) 16px 0; perspective: 1800px; }
   .window {
     position: relative; width: min(1180px, 100%); max-width: 100%; height: min(760px, calc(100svh - 96px)); min-height: 520px;
@@ -175,13 +175,13 @@
     </select>
     <a class="pill-link" href="https://github.com/s1dashu/quiet-md">
       <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
-      <span>GitHub</span><span class="stars"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 .9l2.2 4.6 5 .7-3.6 3.5.9 5L8 12.3l-4.5 2.4.9-5L.8 6.2l5-.7z"/></svg><b data-stars>1.9k</b></span>
+      <span>GitHub</span><span class="stars"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 .9l2.2 4.6 5 .7-3.6 3.5.9 5L8 12.3l-4.5 2.4.9-5L.8 6.2l5-.7z"/></svg><b data-stars>3.1k</b></span>
     </a>
     </div>
   </nav>
 
   <header>
-    <div class="badge"><b data-role="han-meimei"></b><span>Quiet.md</span></div>
+    <div class="badge"><b data-role="han-meimei"></b><span>Quiet</span></div>
     <h1>Han Meimei</h1>
     <p class="lede" data-blurb="han-meimei"></p>
     <p class="more"><a href="/">quiet.md</a></p>
@@ -195,7 +195,7 @@
     <h2 data-i18n="ctaT"></h2>
     <p class="sub" data-i18n="ctaP"></p>
     <div class="actions">
-      <a class="dl mac" href="https://download.quiet.md/latest/quiet-md-macos-arm64.zip">
+      <a class="dl mac" href="https://download.quiet.md/latest/quiet-md-macos-arm64.dmg">
         <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg>
         <span><small data-i18n="dlMac">下载 · Apple Silicon</small><strong>macOS</strong></span>
       </a>
@@ -209,7 +209,7 @@
       </a>
     </div>
     <p class="more">
-      <a href="https://download.quiet.md/latest/quiet-md-macos-x86_64.zip" data-i18n="dlIntel">Intel Mac 版</a>
+      <a href="https://download.quiet.md/latest/quiet-md-macos-x86_64.dmg" data-i18n="dlIntel">Intel Mac 版</a>
       <a href="https://github.com/s1dashu/quiet-md/releases/latest" data-i18n="dlAll">所有版本与校验值</a>
     </p>
   </section>
@@ -332,10 +332,10 @@ if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
     if (c && Date.now() - c.t < 3600e3) return show(c.n);
   } catch {}
   try {
-    const r = await fetch("https://api.github.com/repos/s1dashu/quiet-md", { headers: { Accept: "application/vnd.github+json" } });
+    const r = await fetch("/api/stars");
     if (!r.ok) return;
-    const n = (await r.json()).stargazers_count;
-    if (typeof n !== "number") return;
+    const j = await r.json(), n = j.stars;
+    if (typeof n !== "number") { if (typeof j.text === "string") el.textContent = j.text; return; }
     show(n);
     try { localStorage.setItem("gh-stars", JSON.stringify({ n, t: Date.now() })); } catch {}
   } catch {}

@@ -19,7 +19,7 @@ jobs:
   windows-portable:
     name: Windows x64 portable build
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -42,7 +42,7 @@ jobs:
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
           & cargo build --release --locked
           if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
-          & python scripts/check.py
+          & python scripts/check.py --full
           if ($LASTEXITCODE -ne 0) { throw 'Windows checks failed' }
           & scripts/package-windows.ps1 -Portable -SkipInstaller
           if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
@@ -80,8 +80,7 @@ jobs:
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: v${{ steps.version.outputs.version }}
-          name: Quiet.md ${{ steps.version.outputs.version }}
+          name: Quiet ${{ steps.version.outputs.version }}
           files: |
             dist/quiet-md-*-windows-x64-portable.zip
             dist/quiet-md-*-windows-x64-portable.zip.sha256
-
