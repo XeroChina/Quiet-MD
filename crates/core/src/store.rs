@@ -1301,10 +1301,18 @@ impl Store {
             .unwrap_or_else(|| Self::chosen(crate::vfs::read(Self::location_file()).ok().and_then(|b| serde_json::from_slice::<Location>(&b).ok()).map(|l| crate::paths::rehome(l.path)), Self::default_dir))
     }
 
+    /// 便携版的默认库: `<标记>/Data/Quiet Notes`。`Data/quiet.md` 是日志和字体目录,
+    /// Windows 大小写不敏感,只有它真的是旧便携版库(`Quiet.md`)时才沿用。
+    fn portable_default() -> Option<PathBuf> {
+        let d = crate::app_dirs::portable()?;
+        let old = d.join(OLD_DEFAULT_NAME);
+        Some(if old.is_dir() && Self::is_library(&old) { old } else { d.join(DEFAULT_NAME) })
+    }
+
     /// Whether `root` is where every build, earlier ones too, finds the library without
     /// `library.json`: `Quiet.md` in `docs`.
     fn needs_no_pointer(root: &Path, docs: &Path) -> bool {
-        root == docs.join(OLD_DEFAULT_NAME) || crate::app_dirs::portable().is_some_and(|d| root == Self::default_in(&d))
+        root == docs.join(OLD_DEFAULT_NAME) || Self::portable_default().is_some_and(|d| root == d)
     }
 
     /// The library `library.json` names (`remembered`) when it names one, else the default.
@@ -1316,7 +1324,7 @@ impl Store {
         // The web build's library lives in memory (vfs).
         if cfg!(target_family = "wasm") { return PathBuf::from("/").join(DEFAULT_NAME) }
         // 便携版:库放在 `<标记>/Data`,整目录可带走。
-        if let Some(d) = crate::app_dirs::portable() { return Self::default_in(&d) }
+        if let Some(d) = Self::portable_default() { return d }
         Self::default_in(&Self::documents())
     }
 
