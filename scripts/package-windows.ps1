@@ -94,7 +94,7 @@ try {
         Copy-Item (Join-Path $stage 'quiet_md.exe') (Join-Path $pkg 'Program/quiet_md.exe') -Force
         Copy-Item (Join-Path $stage 'quiet.exe') (Join-Path $pkg 'Program/quiet.exe') -Force
         Copy-Item (Join-Path $stage 'vcruntime140.dll') (Join-Path $pkg 'Program/vcruntime140.dll') -Force
-        Copy-Item (Join-Path $stage 'LICENSE'), (Join-Path $stage 'THIRD_PARTY.md') $pkg -Force
+        Copy-Item LICENSE, THIRD_PARTY.md $pkg -Force
         New-Item -ItemType File -Force (Join-Path $pkg 'portable') | Out-Null
         $zipName = "quiet-md-$version-windows-x64-portable.zip"
         $zip = Join-Path $output $zipName
