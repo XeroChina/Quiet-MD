@@ -1303,7 +1303,9 @@ impl Store {
 
     /// Whether `root` is where every build, earlier ones too, finds the library without
     /// `library.json`: `Quiet.md` in `docs`.
-    fn needs_no_pointer(root: &Path, docs: &Path) -> bool { root == docs.join(OLD_DEFAULT_NAME) }
+    fn needs_no_pointer(root: &Path, docs: &Path) -> bool {
+        root == docs.join(OLD_DEFAULT_NAME) || crate::app_dirs::portable().is_some_and(|d| root == Self::default_in(&d))
+    }
 
     /// The library `library.json` names (`remembered`) when it names one, else the default.
     fn chosen(remembered: Option<PathBuf>, default: impl FnOnce() -> PathBuf) -> PathBuf {
@@ -1313,6 +1315,8 @@ impl Store {
     pub fn default_dir() -> PathBuf {
         // The web build's library lives in memory (vfs).
         if cfg!(target_family = "wasm") { return PathBuf::from("/").join(DEFAULT_NAME) }
+        // 便携版:库放在 `<标记>/Data`,整目录可带走。
+        if let Some(d) = crate::app_dirs::portable() { return Self::default_in(&d) }
         Self::default_in(&Self::documents())
     }
 
