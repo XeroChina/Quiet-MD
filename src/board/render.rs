@@ -295,7 +295,9 @@ impl Painter {
             true
         }));
         if !fresh {
-            let display = element_display(e, scene, m, opts).map(Rc::new);
+            // an element at NaN, inf or past `MAX_EXTENT` (a bad file, a bad reading) isn't
+            // drawn: its outline's loops never ended, filling memory (0.2.9 crash candidate)
+            let display = e.drawable().then(|| element_display(e, scene, m, opts)).flatten().map(Rc::new);
             let mut b = get_element_bounds(e, scene, false);
             let pad = e.stroke_width * 2. + 4.;
             b = [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad];
@@ -647,7 +649,7 @@ fn paint_text(t: &dl::TextRun, d: &ElementDisplay, view: View, h: Hsla, window: 
         if l.text.is_empty() { continue; }
         let line = window.text_system().shape_line(SharedString::from(l.text.clone()), px(size), &runs(&l.text, t.font_family, h), None);
         let at = view.to_screen(d.to_scene([l.x, l.baseline]));
-        let x = match t.align { TextAlign::Left => at.x, TextAlign::Center => at.x - line.width / 2., TextAlign::Right => at.x - line.width };
+        let x = match t.align { TextAlign::Left if t.rtl => at.x - line.width, TextAlign::Left => at.x, TextAlign::Center => at.x - line.width / 2., TextAlign::Right => at.x - line.width };
         // with no leading, GPUI puts the baseline `ascent` below the origin
         let _ = line.paint(point(x, at.y - line.ascent), line.ascent + line.descent, gpui::TextAlign::Left, None, window, cx);
     }
@@ -691,7 +693,7 @@ fn text_sprite(t: &dl::TextRun, m: &GpuiMeasure) -> Option<(SharedString, [f64; 
     let (mut x1, mut x2) = (f64::INFINITY, f64::NEG_INFINITY);
     for l in &t.lines {
         let w = m.line_width(&l.text, font);
-        let left = match t.align { TextAlign::Left => l.x, TextAlign::Center => l.x - w / 2., TextAlign::Right => l.x - w };
+        let left = match t.align { TextAlign::Left if t.rtl => l.x - w, TextAlign::Left => l.x, TextAlign::Center => l.x - w / 2., TextAlign::Right => l.x - w };
         (x1, x2) = (x1.min(left), x2.max(left + w));
     }
     let (y1, y2) = (t.lines.first()?.top, t.lines.last()?.top + t.line_height);
@@ -703,7 +705,7 @@ fn text_sprite(t: &dl::TextRun, m: &GpuiMeasure) -> Option<(SharedString, [f64; 
     for l in &t.lines {
         if l.text.is_empty() { continue; }
         let w = m.line_width(&l.text, font);
-        let left = match t.align { TextAlign::Left => l.x, TextAlign::Center => l.x - w / 2., TextAlign::Right => l.x - w };
+        let left = match t.align { TextAlign::Left if t.rtl => l.x - w, TextAlign::Left => l.x, TextAlign::Center => l.x - w / 2., TextAlign::Right => l.x - w };
         let d = glyph_path(&m.0, &l.text, t.font_family, t.font_size, left, l.baseline);
         svg.push_str(&format!(r##"<path d="{d}" fill="#000"/>"##));
     }

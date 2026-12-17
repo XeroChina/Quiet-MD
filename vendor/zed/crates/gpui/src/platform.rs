@@ -1251,6 +1251,10 @@ pub struct WindowInsets {
     /// Content inset from an edge by `d` lines up with the display by using a
     /// radius of `radius - d`. (iOS 26+: a concentric `UICornerConfiguration`.)
     pub corner_radii: Corners<Pixels>,
+    /// quiet.md: the edges the system keeps for its own gestures (Android's back swipe under
+    /// gesture navigation: `WindowInsets.Type.systemGestures()`); a pan starting there is the
+    /// system's. Zero where the platform doesn't say (iOS).
+    pub gestures: Edges<Pixels>,
 }
 
 impl WindowInsets {
@@ -2635,6 +2639,10 @@ pub struct TextInputConfiguration {
     /// quiet.md: the field takes digits only (a sign-in code): software keyboards show their
     /// number pad (iOS `UIKeyboardType::NumberPad`, Android `TYPE_CLASS_NUMBER`).
     pub numeric: bool,
+    /// quiet.md: the field takes an email address: software keyboards show their email layout
+    /// (iOS `UIKeyboardType::EmailAddress`, Android `TYPE_TEXT_VARIATION_EMAIL_ADDRESS`, where a
+    /// Chinese input method types `.` rather than `。`).
+    pub email: bool,
 }
 
 /// Automatic capitalization applied by software keyboards.

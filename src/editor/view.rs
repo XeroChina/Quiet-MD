@@ -224,6 +224,10 @@ pub struct Editor {
     pub(super) marquee: Option<Marquee>,
     /// A touch long press selected a word and its drag extends the selection (iOS).
     pub(super) long_press: bool,
+    /// The word a long press picked, kept whole while its finger moves (`long_press_to`).
+    pub(super) long_word: Option<(Pos, Pos)>,
+    /// A long press holds a picture: moving on drags it (`on_long_press`).
+    pub(super) long_image: bool,
     /// Touch mode: selection handles, the edit menu, a tap's block handle (`touch.rs`).
     pub(super) touch: super::touch::Touch,
     /// Text drag: the pointer's last position and when the page last scrolled
@@ -260,6 +264,8 @@ pub struct Editor {
     /// I-beam left where the user clicked doesn't sit on top of the new text.
     pub pointer_hidden: bool,
     pub autoscroll: bool,
+    /// 平滑光标: the caret on its way (caret_glide.rs).
+    pub(super) caret_glide: super::caret_glide::CaretGlide,
     /// 打字机模式's glide toward the middle (丰富 motion): when the last step
     /// ran, where the page stood before it and for how many frames it hasn't
     /// moved (`apply_reveal`).
@@ -280,8 +286,6 @@ pub struct Editor {
     pub(super) tw_centred: bool,
     pub(super) tw_size: Option<Size<Pixels>>,
     pub(super) tw_snap: bool,
-    /// Last applied (text color, background) from the color panel.
-    pub last_color: (Option<ColorName>, Option<ColorName>),
     /// The colour panel's 自定义 picker open under its text row (false) or its background
     /// row (true), for the handle menu's block if any (#606).
     pub(super) custom_pick: Option<(bool, Option<BlockId>)>,
@@ -319,6 +323,8 @@ pub struct Editor {
     /// Child pages of the open document (kept current by the workspace).
     pub sub_pages: Vec<SubPage>,
     pub(super) cat_entries: Rc<Vec<super::catalogue::CatEntry>>,
+    /// The `[TOC]` lines (toc.rs), and the `core.generation` they were found at.
+    pub(super) tocs: (Option<u64>, Vec<BlockId>),
     /// The `core.generation` `cat_entries` was built from.
     pub(super) cat_generation: Option<u64>,
     /// The outline's measured width, and the generation and UI font it was measured for.
@@ -549,7 +555,7 @@ impl Editor {
         let focus = cx.focus_handle().tab_stop(true);
         let mut subs = vec![
             // the caret blinks only while it is focused in the front window (`restart_blink`)
-            cx.on_focus(&focus, window, |e, window, cx| e.restart_blink(window, cx)),
+            cx.on_focus(&focus, window, |e, window, cx| { e.quiet_blur(); e.restart_blink(window, cx) }),
             cx.observe_window_activation(window, |e, window, cx| { e.restart_blink(window, cx); cx.notify(); }),
             cx.subscribe_in(&number_field, window, |this, _, ev: &TextFieldEvent, window, cx| {
                 if !matches!(this.menu, Some(Menu::OrderedNumber { edit: true, .. })) { return }
@@ -624,6 +630,7 @@ impl Editor {
             focus: focus.clone(),
             cache: Default::default(),
             block_bounds: Default::default(),
+            caret_glide: Default::default(),
             grids_across: Default::default(),
             list: ListState::new(0, ListAlignment::Top, px(super::scrollbar::OVERDRAW)),
             items: vec![],
@@ -645,6 +652,8 @@ impl Editor {
             dragging: false,
             marquee: None,
             long_press: false,
+            long_word: None,
+            long_image: false,
             touch: Default::default(),
             drag_at: None,
             drag_scrolled: None,
@@ -675,7 +684,6 @@ impl Editor {
             tw_centred: false,
             tw_size: None,
             tw_snap: false,
-            last_color: (None, Some(ColorName("light-yellow".into()))),
             custom_pick: None,
             color_field,
             last_lang: "Plain Text".into(),
@@ -700,6 +708,7 @@ impl Editor {
             cat_float: false,
             sub_pages: vec![],
             cat_entries: Rc::default(),
+            tocs: Default::default(),
             cat_generation: None,
             cat_width: (None, 0.),
             cat_hover: None,
@@ -771,8 +780,10 @@ impl Editor {
     // ---- bookkeeping
 
     /// 阅读位置: the top row and how far into it the page sits. `None` at the
-    /// very top, so a document that was never scrolled keeps no entry.
+    /// very top, so a document that was never scrolled keeps no entry. One not drawn
+    /// yet is still where it is to be put.
     pub fn scroll_top(&self) -> Option<(usize, f32)> {
+        if self.restore_top.is_some() { return self.restore_top }
         let top = self.list.logical_scroll_top();
         (top.item_ix > 0 || top.offset_in_item > px(0.)).then(|| (top.item_ix, f32::from(top.offset_in_item)))
     }
@@ -900,6 +911,8 @@ impl Editor {
             self.caret_row_end = None;
             self.core.dirty = false;
             self.typing = true;
+            // an edit (typing over the words, 粘贴) closes the touch edit menu, as the system's text does
+            self.touch.menu = false;
             self.hide_link_card(cx);
             cx.emit(EditorEvent::Changed);
             self.refresh_find(false, cx);
@@ -1464,7 +1477,8 @@ impl Editor {
             directories: false,
             multiple: true,
             prompt: Some(crate::settings::text("插入图片").into()),
-            extensions: None,
+            // what a picture block takes (Android's picker then lists pictures only, not every file)
+            extensions: Some(super::image::PICKABLE.iter().map(|e| SharedString::from(*e)).collect()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -1602,12 +1616,8 @@ impl Editor {
     /// Text color / background from the color panel (None = default).
     pub fn apply_color(&mut self, text: Option<Option<ColorName>>, bg: Option<Option<ColorName>>, window: &mut Window, cx: &mut Context<Self>) {
         if self.markdown { return; }
-        if let Some(t) = &text {
-            self.last_color.0 = t.clone();
-        }
-        if let Some(b) = &bg {
-            self.last_color.1 = b.clone();
-        }
+        let name = |c: &Option<Option<ColorName>>| c.as_ref().map(|c| c.as_ref().map(|c| c.0.clone()));
+        crate::settings::remember_last_colors(name(&text), name(&bg));
         let (t, b) = (&text, &bg);
         let f = move |m: &mut Marks| {
             if let Some(t) = t {
@@ -1619,6 +1629,7 @@ impl Editor {
         };
         match self.whole_blocks() {
             Some(ids) => self.core.apply_marks_to_blocks(&ids, f),
+            None if self.vim_enabled() => self.vim.format(&mut self.core, |core| core.apply_marks(f)),
             None => self.core.apply_marks(f),
         }
         self.changed(window, cx);
@@ -1698,6 +1709,8 @@ impl Editor {
             } else {
                 self.core.apply_marks_to_blocks(&ids, move |m| set(m, true));
             }
+        } else if self.vim_enabled() {
+            self.vim.format(&mut self.core, |core| core.toggle_mark(get, set));
         } else {
             self.core.toggle_mark(get, set);
         }
@@ -2181,8 +2194,8 @@ impl Editor {
         } else if self.core.in_block_mode() {
             self.core.delete_selected_blocks();
         } else {
-            self.core.backspace_to_title = crate::settings::prefs().backspace_to_title;
-            self.core.backspace();
+            self.sync_typing();
+            if !self.core.unpair_backspace() { self.core.backspace(); }
             self.vim.note_inserted_key(fdl_core::editor::vim::InsertKey::Backspace);
         }
         self.toolbar_hidden = true;
@@ -2293,6 +2306,7 @@ impl Editor {
             self.vim.note_inserted_text(&format!("\n{indent}"));
             self.core.break_coalescing();
         } else {
+            self.sync_typing();
             if !self.core.markdown_enter_shortcut() { self.core.enter(); }
             self.vim.note_inserted_key(fdl_core::editor::vim::InsertKey::Enter);
         }
@@ -2343,7 +2357,9 @@ impl Editor {
             return;
         }
         if !self.core.in_block_mode() && self.core.is_code(self.core.sel.head.block) {
-            self.core.insert_text("    ");
+            self.sync_typing();
+            let unit = self.core.typing.indent();
+            self.core.insert_text(unit);
         } else if self.core.in_block_mode() || !self.core.cell_step(true) {
             self.core.indent();
         }
@@ -2355,11 +2371,13 @@ impl Editor {
             return;
         }
         if !self.core.in_block_mode() && self.core.is_code(self.core.sel.head.block) {
-            // Remove up to 4 leading spaces of the current line.
+            // Remove a leading tab or up to a level of spaces (设置 › 编辑 › 代码缩进) of the current line.
+            self.sync_typing();
+            let w = if self.core.typing.code_indent == 2 { 2 } else { 4 };
             let h = self.core.sel.head;
             let text = self.core.text_of(h.block).map(|t| t.text.clone()).unwrap_or_default();
             let ls = text[..h.offset].rfind('\n').map(|i| i + 1).unwrap_or(0);
-            let n = text[ls..].chars().take(4).take_while(|c| *c == ' ').count();
+            let n = if text[ls..].starts_with('\t') { 1 } else { text[ls..].chars().take(w).take_while(|c| *c == ' ').count() };
             if n > 0 {
                 self.core.checkpoint(core::EditKind::Other);
                 self.core.text_mut(h.block).unwrap().replace(ls..ls + n, &RichText::default());
@@ -2558,16 +2576,18 @@ impl Editor {
 
     /// ⌘V. Our own copies paste as DocxXML; other apps' HTML is converted;
     /// images win over their text fallback; plain text is read as Markdown.
+    /// 设置 › 编辑 › 粘贴其他应用的内容 › 只保留文字: other apps' text pastes as ⌘⇧V's.
     fn on_paste(&mut self, _: &k::Paste, window: &mut Window, cx: &mut Context<Self>) {
-        self.paste(false, window, cx);
+        self.paste_with(false, crate::settings::prefs().paste_plain, window, cx);
     }
 
     /// ⌘⇧V 粘贴为纯文本: the characters as they are, no Markdown parsing.
     fn on_paste_plain(&mut self, _: &k::PastePlain, window: &mut Window, cx: &mut Context<Self>) {
-        self.paste(true, window, cx);
+        self.paste_with(true, false, window, cx);
     }
 
-    fn paste(&mut self, plain: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// `text_only`: plain unless it is a copy from Quiet, a picture or files.
+    fn paste_with(&mut self, plain: bool, text_only: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard(window, cx) {
             return;
         }
@@ -2612,6 +2632,7 @@ impl Editor {
         let md = self.markdown;
         let keep = |b: Vec<Block>| if md { crate::markdown::keepable(b) } else { b };
         let internal = meta.and_then(|xml| docxml::parse(&xml).ok()).map(|d| keep(d.blocks)).filter(|b| !b.is_empty());
+        let plain = plain || (text_only && internal.is_none() && image.is_none() && file_refs.is_none_or(|f| f.is_empty()));
         // Board JSON (elements copied from a board, ours or excalidraw.com's, or a whole
         // `.excalidraw`): a 画板 block holding them, its pictures put into `.assets`.
         // A Markdown file can't keep a board: it takes the text.
@@ -2623,11 +2644,8 @@ impl Editor {
         }
         let html = match &fake {
             Some(f) => f.html.clone(),
-            // Math in the text keeps the HTML out (chat apps' HTML drops it), not in a spreadsheet's cells.
-            None if !plain && internal.is_none() && rich_target
-                && (!text.as_deref().is_some_and(crate::paste::has_math) || text.as_deref().and_then(crate::paste::tsv_table).is_some()) => {
-                crate::clipboard::clipboard_html(item.as_ref())
-            }
+            // HTML that lost the text's formulas gives way to the text (`paste::rich_paste`).
+            None if !plain && internal.is_none() && rich_target => crate::clipboard::clipboard_html(item.as_ref()),
             None => None,
         };
         let html = html.filter(|_| !plain && rich_target).map(|h| {
@@ -2737,6 +2755,7 @@ impl Editor {
         self.slash = None;
         self.marked = None;
         self.core.undo();
+        if self.vim_enabled() { self.vim.after_undo(&mut self.core); }
         self.changed(window, cx);
     }
 
@@ -2748,6 +2767,7 @@ impl Editor {
         self.slash = None;
         self.marked = None;
         self.core.redo();
+        if self.vim_enabled() { self.vim.after_undo(&mut self.core); }
         self.changed(window, cx);
     }
 
@@ -2807,9 +2827,19 @@ impl Editor {
 
     fn on_apply_last_color(&mut self, _: &k::ApplyLastColor, window: &mut Window, cx: &mut Context<Self>) {
         if self.guard(window, cx) {
-            let (t, b) = self.last_color.clone();
+            let (t, b) = last_color();
             self.apply_color(Some(t), Some(b), window, cx);
         }
+    }
+
+    fn preset_key(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guard(window, cx) { self.apply_color_preset(i, window, cx); }
+    }
+
+    /// 我的配色's nth (⌃⌥1…8): both its colours, a half it leaves out cleared.
+    pub fn apply_color_preset(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = crate::settings::prefs().color_presets.get(i).cloned() else { return };
+        self.apply_color(Some(c.text.map(ColorName)), Some(c.bg.map(ColorName)), window, cx);
     }
 
     fn turn_key(&mut self, kind: BlockKind, window: &mut Window, cx: &mut Context<Self>) {
@@ -2963,7 +2993,10 @@ impl Editor {
             .on_action(guard(cx, |e, _: &k::VimCtrlD, w, cx| e.vim_ctrl('d', w, cx)))
             .on_action(guard(cx, |e, _: &k::VimCtrlU, w, cx| e.vim_ctrl('u', w, cx)))
             .on_action(guard(cx, |e, _: &k::VimCtrlO, w, cx| e.vim_ctrl('o', w, cx)))
-            .on_action(guard(cx, |e, _: &k::VimCtrlI, w, cx| e.vim_ctrl('i', w, cx)))
+            .on_action(guard(cx, |e, _: &k::VimCtrlI, w, cx| {
+                // off the Mac 斜体 is Ctrl+I too: in Visual, where there is nowhere to jump, it is that
+                if !cfg!(target_os = "macos") && e.vim_in_visual() { e.on_italic(&k::Italic, w, cx) } else { e.vim_ctrl('i', w, cx) }
+            }))
             .on_action(guard(cx, Self::on_backspace))
             .on_action(guard(cx, Self::on_delete))
             .on_action(guard(cx, Self::on_delete_word_back))
@@ -2995,6 +3028,14 @@ impl Editor {
             .on_action(guard(cx, Self::on_inline_code))
             .on_action(guard(cx, Self::on_link))
             .on_action(guard(cx, Self::on_apply_last_color))
+            .on_action(guard(cx, |e, _: &k::ApplyColorPreset1, w, cx| e.preset_key(0, w, cx)))
+            .on_action(guard(cx, |e, _: &k::ApplyColorPreset2, w, cx| e.preset_key(1, w, cx)))
+            .on_action(guard(cx, |e, _: &k::ApplyColorPreset3, w, cx| e.preset_key(2, w, cx)))
+            .on_action(guard(cx, |e, _: &k::ApplyColorPreset4, w, cx| e.preset_key(3, w, cx)))
+            .on_action(guard(cx, |e, _: &k::ApplyColorPreset5, w, cx| e.preset_key(4, w, cx)))
+            .on_action(guard(cx, |e, _: &k::ApplyColorPreset6, w, cx| e.preset_key(5, w, cx)))
+            .on_action(guard(cx, |e, _: &k::ApplyColorPreset7, w, cx| e.preset_key(6, w, cx)))
+            .on_action(guard(cx, |e, _: &k::ApplyColorPreset8, w, cx| e.preset_key(7, w, cx)))
             .on_action(guard(cx, Self::on_insert_reminder))
             .on_action(guard(cx, Self::on_turn_text))
             .on_action(guard(cx, Self::on_turn_h1))
@@ -3231,12 +3272,16 @@ impl Editor {
                 if self.hold_comment(ev.position, cx) { window.prevent_default(); cx.stop_propagation(); return }
                 let Some((pos, _)) = self.pos_at(ev.position) else { return };
                 let text = self.core.text_of(pos.block).map(|t| t.text.clone()).unwrap_or_default();
-                // An image: selected, for its toolbar (a tap opens it in the viewer).
+                // An image: selected, for its toolbar (a tap opens it in the viewer); moved on from
+                // there, it is dragged as its handle would be: up or down the page, or to the side
+                // of another picture for a row (as Photos lifts a picture under a long press).
                 if crate::design::touch() && !self.read_only && matches!(self.core.kind_of(pos.block), Some(BlockKind::Image { .. })) {
                     crate::phone::haptic(crate::phone::Haptic::Medium);
                     window.focus(&self.focus, cx);
                     self.core.clear_block_sel();
                     self.set_caret(Pos::new(pos.block, 0), false);
+                    self.press_handle(pos.block, ev.position);
+                    self.long_image = self.block_drag.is_some();
                     window.prevent_default();
                     cx.stop_propagation();
                     return cx.notify();
@@ -3268,26 +3313,65 @@ impl Editor {
                 self.goal_x = None;
                 self.slash = None;
                 self.marked = None;
-                let r = core::word_at(&text, pos.offset);
+                // the finger on a line's last character finds the place after it (the nearest
+                // place): the word is the one just before
+                let mut r = core::word_at(&text, pos.offset);
+                if r.is_empty() && let Some((i, _)) = text[..pos.offset.min(text.len())].char_indices().last() { r = core::word_at(&text, i) }
+                // between two words (on the space): the word before, else the one after, as Android's own text picks
+                if text.get(r.clone()).is_some_and(|w| w.chars().all(char::is_whitespace)) {
+                    let before = text[..r.start].char_indices().last().map(|(i, _)| core::word_at(&text, i));
+                    let after = (r.end < text.len()).then(|| core::word_at(&text, r.end));
+                    if let Some(w) = before.into_iter().chain(after).find(|w| text.get(w.clone()).is_some_and(|w| !w.trim().is_empty())) { r = w }
+                }
                 self.set_caret(Pos::new(pos.block, r.start), false);
                 self.core.sel.head = Pos::new(pos.block, r.end);
                 self.toolbar_hidden = false;
                 self.long_press = true;
+                self.long_word = Some((Pos::new(pos.block, r.start), Pos::new(pos.block, r.end)));
                 crate::phone::haptic(crate::phone::Haptic::Medium);
                 window.prevent_default();
                 cx.stop_propagation();
                 self.restart_blink(window, cx);
                 cx.notify();
             }
-            TouchPhase::Moved if self.long_press => self.drag_to(ev.position, cx),
+            // (a finger's tremble is not a drag: it starts once it has gone a little way)
+            TouchPhase::Moved if self.long_image => {
+                let started = self.block_drag.as_ref().is_some_and(|d| d.started);
+                if started || (ev.position - ev.start_position).magnitude() > 10. { self.block_drag_move(ev.position, true, window, cx) }
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled if self.long_image => {
+                self.long_image = false;
+                let started = self.block_drag.as_ref().is_some_and(|d| d.started);
+                if started && ev.phase == TouchPhase::Ended { self.end_block_drag(Some(ev.position), window, cx) } else { self.block_drag = None; self.toolbar_hidden = false; cx.notify() }
+            }
+            TouchPhase::Moved if self.long_press => self.long_press_to(ev.position, cx),
             // Let go of a word or what the drag reached: its menu.
             TouchPhase::Ended | TouchPhase::Cancelled if self.long_press => {
                 self.long_press = false;
+                self.long_word = None;
                 self.touch.menu = true;
+                self.touch.hushed_clear();
                 cx.notify();
             }
             _ => {}
         }
+    }
+
+    /// A long press's finger moving: the word it picked stays whole and the selection runs from its
+    /// far end to the finger, as Android's and iOS's own text does. (A finger never holds still: on
+    /// the word, `drag_to` would shrink the selection to the caret, and the press bring the caret's menu.)
+    fn long_press_to(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((ws, we)) = self.long_word else { return self.drag_to(p, cx) };
+        let Some((pos, at_row_end)) = self.pos_at(p) else { return };
+        self.drag_at = Some(p);
+        let on_word = pos.block == ws.block && (ws.offset..=we.offset).contains(&pos.offset);
+        let sel = if on_word { Selection { anchor: ws, head: we } } else {
+            self.core.sel = Selection { anchor: ws, head: pos };
+            if self.core.ordered().0 == pos { Selection { anchor: we, head: pos } } else { Selection { anchor: ws, head: pos } }
+        };
+        self.core.sel = sel;
+        self.caret_row_end = (!on_word && at_row_end).then_some((pos.block, pos.offset));
+        cx.notify();
     }
 
     pub fn drag_to(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
@@ -3477,7 +3561,7 @@ impl Editor {
             return;
         }
         let near = self.block_bounds.borrow().get(&id).is_some_and(|b| {
-            Bounds::from_corners(point(b.left() - px(60.), b.top() - px(12.)), point(b.right(), b.bottom() + px(12.))).contains(&p)
+            Bounds::from_corners(point(b.left() - px(62.), b.top() - px(12.)), point(b.right(), b.bottom() + px(12.))).contains(&p)
         }) || self.handle_rect(id, self.is_empty_line(id)).is_some_and(|r| r.dilate(px(4.)).contains(&p));
         if !near {
             self.hover = None;
@@ -3486,13 +3570,13 @@ impl Editor {
     }
 
     /// The block whose handle `p` would show: the smallest handle target
-    /// under it, or in the 60px left of one (its handle's reach, in a 分栏 column after the first).
+    /// under it, or in the 62px left of one (its handle's reach, in a 分栏 column after the first).
     pub(super) fn hover_target(&self, p: Point<Pixels>) -> Option<BlockId> {
         let bb = self.block_bounds.borrow();
         let mut best: Option<(f32, BlockId)> = None;
         for id in &self.handle_targets {
             let Some(b) = bb.get(id) else { continue };
-            let ext = Bounds::from_corners(point(b.left() - px(60.), b.top()), b.bottom_right());
+            let ext = Bounds::from_corners(point(b.left() - px(62.), b.top()), b.bottom_right());
             // A narrow handle (分栏) reaches no further than its column gap.
             if ext.contains(&p) && !(self.narrow_handle(*id) && p.x < b.left() + px(self.handle_dx(*id, false) - 2.)) {
                 let area = f32::from(b.size.width) * f32::from(b.size.height);
@@ -3541,8 +3625,8 @@ impl Editor {
     }
 
     pub fn block_menu_action(&mut self, block: BlockId, act: BlockAct, window: &mut Window, cx: &mut Context<Self>) {
-        // The 标题行 / 标题列 switches flip in place; the menu stays open.
-        if !matches!(act, BlockAct::HeaderRow | BlockAct::HeaderCol) {
+        // The switches (标题行 / 标题列, 显示行号) flip in place; the menu stays open.
+        if !matches!(act, BlockAct::HeaderRow | BlockAct::HeaderCol | BlockAct::LineNumbers) {
             self.menu = None;
         }
         match act {
@@ -3562,6 +3646,12 @@ impl Editor {
             BlockAct::Delete => {
                 self.core.menu_targets(block);
                 self.core.delete_selected_blocks();
+            }
+            BlockAct::LineNumbers => {
+                // One undo step, like 自动换行 in the block's toolbar.
+                self.core.checkpoint(core::EditKind::Other);
+                if let Some(BlockKind::Code { lines, .. }) = self.core.block_mut(block).map(|b| &mut b.kind) { *lines = !*lines; }
+                return self.changed_preserving_viewport(window, cx);
             }
             BlockAct::Json(f) => {
                 self.core.block_sel = None;
@@ -3647,9 +3737,21 @@ impl Editor {
             self.type_text(mark, window, cx);
             return self.type_text(rest, window, cx);
         }
+        self.sync_typing();
+        // 自动配对括号和引号: a closing one steps over the one already there, an opening one wraps a selection.
+        if self.core.pair_before(&s) {
+            self.vim.note_inserted_text(&s);
+            self.core.markdown_inline_shortcut();
+            self.toolbar_hidden = true;
+            self.goal_x = None;
+            return self.changed(window, cx);
+        }
         self.core.insert_text(&s);
         self.vim.note_inserted_text(&s);
         if crate::settings::prefs().cjk_spacing { self.core.space_typed(s.len()); }
+        self.core.smart_typed(&s);
+        self.core.calc_typed(&s);
+        self.core.pair_typed(&s);
         if s == " " {
             let _ = self.core.markdown_block_shortcut() || self.core.markdown_divider() || self.core.autolink();
         } else if s == "-" {
@@ -3665,6 +3767,19 @@ impl Editor {
         self.toolbar_hidden = true;
         self.goal_x = None;
         self.changed(window, cx);
+    }
+
+    /// 设置 › 编辑's typing options, for the `Core` to type with.
+    pub(super) fn sync_typing(&mut self) {
+        let p = crate::settings::prefs();
+        self.core.backspace_to_title = p.backspace_to_title;
+        self.core.typing = fdl_core::editor::core::Typing {
+            md_shortcuts: p.md_shortcuts,
+            auto_pair: p.auto_pair,
+            smart_punct: p.smart_punct,
+            calc: p.calc,
+            code_indent: match p.code_indent.as_str() { "2" => 2, "tab" => 0, _ => 4 },
+        };
     }
 
     fn head_text(&self) -> Option<String> {
@@ -3723,6 +3838,8 @@ pub enum BlockAct {
     Turn(BlockKind),
     /// A code block's 格式化 JSON / 压缩 JSON: the whole block.
     Json(JsonFormat),
+    /// A code block's 显示行号 switch.
+    LineNumbers,
     /// Tables: 设置为标题行 / 标题列, 均分列宽.
     HeaderRow,
     HeaderCol,
@@ -3892,4 +4009,10 @@ fn new_table_file() -> Option<String> {
     let path = crate::store::Store::assets_dir().join(&name);
     crate::table::sqlite::create(&path, &crate::table::blank_base()).ok()?;
     fdl_core::paths::portable_in(&path, &crate::store::Store::active_dir())
+}
+
+/// The (text colour, highlight) last applied in any note.
+pub(crate) fn last_color() -> (Option<ColorName>, Option<ColorName>) {
+    let (t, b) = crate::settings::last_colors();
+    (t.map(ColorName), b.map(ColorName))
 }

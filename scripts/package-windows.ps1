@@ -1,10 +1,16 @@
 param(
     [string]$Iscc = 'ISCC.exe',
-    [switch]$Portable,
-    [switch]$SkipInstaller,
     [string]$CertificateThumbprint,
     [string]$TimestampUrl = 'http://time.certum.pl',
-    [string]$SignTool = 'signtool.exe'
+    [string]$SignTool = 'signtool.exe',
+    # The web build for Quiet in an agent's side panel (web/build.sh on a Mac, or the one release.sh puts in the
+    # app's Resources/web), installed in web beside quiet_md.exe. Required outside CI.
+    [string]$Web,
+    # 便携版: 根目录是启动器 `quiet_md.exe` 与 `portable` 标记,程序本体在 `Program/`,
+    # 用户文件在 `Data/`(crates/core/src/app_dirs.rs)。
+    [switch]$Portable,
+    # 跳过 Inno Setup,只产便携 ZIP(CI 用)。
+    [switch]$SkipInstaller
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -58,6 +64,11 @@ try {
     if (!$runtime) { throw 'The redistributable x64 vcruntime140.dll was not found' }
     Copy-Item $runtime.FullName $stage -Force
     if (!$SkipInstaller) {
+        if ($Web) {
+            if (!(Test-Path (Join-Path $Web 'quiet_md_bg.wasm'))) { throw "$Web holds no web build (quiet_md_bg.wasm)" }
+            Copy-Item $Web (Join-Path $stage 'web') -Recurse -Force
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $stage 'web/libraries'), (Join-Path $stage 'web/index.html')
+        } elseif (!$env:CI) { throw 'Pass -Web <web build> (web/build.sh on a Mac): the panel in Codex and Claude opens with it' }
         $compilerArgs = @("/DAppVersion=$version", "/DAppSource=$stage", "/O$stage")
         if ($signed) {
             $signScript = Join-Path $PSScriptRoot 'sign-windows-file.ps1'
@@ -86,8 +97,8 @@ try {
         Write-Output "$mode installer: $(Join-Path $output $name)"
     }
     if ($Portable) {
-        # 便携版: 根目录是启动器 `quiet_md.exe` 和一个空的 `portable` 标记,程序本体与
-        # 运行库在 `Program/`,用户文件都在 `<根>/Data`(crates/core/src/app_dirs.rs)。
+        # 便携版: 根目录是启动器 `quiet_md.exe` 和空的 `portable` 标记,程序本体与运行库在
+        # `Program/`,用户文件都在 `<根>/Data`(crates/core/src/app_dirs.rs)。
         $pkg = Join-Path $output ([guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Force (Join-Path $pkg 'Program') | Out-Null
         Copy-Item (Join-Path $stage 'quiet_md_launcher.exe') (Join-Path $pkg 'quiet_md.exe') -Force

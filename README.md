@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <b>Sync free through your own Cloudflare account</b>: no credit card, and your phone and the web connect too. <a href="cloud/selfhost/README.md">Self-hosting in one click →</a>
+  <b>Sync free through your own Cloudflare account</b>: no credit card, and the web connects too. <a href="cloud/selfhost/README.md">Self-hosting in one click →</a>
 </p>
 
 <p align="center">
@@ -47,7 +47,7 @@
 
 ## Why Quiet
 
-**📁 Your notes are just files.** No account, no cloud, and nothing goes over the network by default, apart from the optional update check, anonymous daily usage counts from the app and the `quiet` command line tool (only counts such as how often the app was opened, sent with the version, operating system, CPU architecture and a random id; until you change it, this is on or off as Check for updates automatically is; turn them off in Settings › Network & Privacy › Anonymous usage statistics), and font downloads you cause: the handwriting font for Chinese, Japanese and Korean the first time a whiteboard needs it, and a downloadable document font when you pick one. Every folder in the sidebar is a real folder on your disk, and every note is a file named after its title: `.md` for Markdown, `.xml` for rich documents. Sync them with iCloud, Git or anything you like. If you ever stop using Quiet, your files stay right where they are.
+**📁 Your notes are just files.** No account, no cloud, and nothing goes over the network by default, apart from the optional update check, anonymous daily usage counts from the app and the `quiet` command line tool (only counts such as how often the app was opened, sent with the version, operating system, CPU architecture and a random id; until you change it, this is on or off as Check for updates automatically is; turn them off in Settings › Network & Privacy › Anonymous usage statistics), a crash report the next time Quiet opens after it quit on an error (only where it went wrong, the version and the system, never your documents; turn it off in Settings › Network & Privacy › Send crash reports), and font downloads you cause: the handwriting font for Chinese, Japanese and Korean the first time a whiteboard needs it, and a downloadable document font when you pick one. Every folder in the sidebar is a real folder on your disk, and every note is a file named after its title: `.md` for Markdown, `.xml` for rich documents. Sync them with iCloud, Git or anything you like. If you ever stop using Quiet, your files stay right where they are.
 
 **⚡ Native, and fast.** The whole interface is drawn on the GPU by Rust and [GPUI](https://www.gpui.rs/). No Electron, no WebView. In a one-million-character note, typing takes about 5 ms a frame, and a 120 Hz display allows 8.3.
 
@@ -175,7 +175,7 @@ Claude Code: `claude plugin marketplace add s1dashu/quiet-md`, then `claude plug
 Prefer not to use a Quiet account? Put Quiet's sync service on your own Cloudflare account. The free plan is enough, there's no Quiet account or Google sign-in, and your files only pass through your account.
 
 1. In Quiet on a computer, open Settings › Sync › **Your own server** › Deploy to Cloudflare. **Open Cloudflare** makes an API token with the right permissions filled in. Paste it and choose **Deploy**. It takes about 20 seconds, and this computer is then connected.
-2. On a phone, choose **Add Device** on the computer and scan the QR code with the Camera. On another computer, paste the link Add Device gives into the same page.
+2. On another computer, choose **Add Device** on this one and paste the link it gives into the same page.
 
 In mainland China, enter a hostname on a domain you have on Cloudflare when deploying, because `workers.dev` can't be reached there. From the command line: `quiet sync deploy --token-stdin < token.txt`, then `quiet sync pair`. There's also a [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/s1dashu/quiet-md/tree/main/cloud/selfhost) button, and the details are in [cloud/selfhost](cloud/selfhost/README.md).
 
@@ -207,16 +207,15 @@ Thanks to everyone who has helped build Quiet. Issues are welcome; for now we pr
 
 ## Recent updates
 
+- **0.2.12** (Dec 14): a [TOC] line shows the contents; mark your reading place; right-to-left text (Arabic and others) laid out properly; new opt-in editing settings; nothing pushed off screen in narrow windows.
+  - **Writing**: three switches in Settings › Editing, all off by default: work out sums after = (#570), a smooth caret (#672), page numbers when printing or exporting a PDF (#689); a line of only [TOC] shows the document's contents (#709); inline formulas take the size of the words around them (#677).
+  - **Reading**: "…" › View › Mark Place, with Back to mark once you scroll away (#710); quitting keeps the place you were reading (#680); the "…" menu is two levels at most, with Keep Window on Top on the first.
+  - **Layout**: right-to-left text gets its quotes, callouts and list markers on the right, code stays left-to-right, and exports carry the direction; opening the sidebar by the screen's right edge no longer pushes the window off screen, and a narrow pane's floating toolbar puts what doesn't fit into More (#697); the sidebar slides with Animation on High.
+  - **Also**: data tables filter by the past or next N days (#610); long tables scroll smoothly; animated WebP moves (#674); videos play in the Mac's own player (#684); a backslash at a Markdown line's end is a line break (#676); Vim's ⌘B and ⌘I work in Normal and Visual (#719); Linux windows resize from their edges (#704).
+- **0.2.11** (Dec 13): no more crashes opening a whiteboard on macOS 26 and 27; reminders on Windows and Linux; spell check off by default; updates restart in a fraction of a second; folders can be pinned.
+- **0.2.10** (Dec 11): encrypting a big library no longer times out or starts over; a sort button for the sidebar with Folders first; tidier folder page menus; a recovery code of letters and digits.
+- **0.2.9** (Dec 11): a hotfix for 0.2.8: folders whose move to encryption was interrupted sync again, and stuck ones recover on their own; charts and Mermaid diagrams at a frame's edge are no longer cut off; the command line shows encrypted folders' names.
 - **0.2.8** (Dec 11): free sync through your own Cloudflare account; Codex and Claude plugins; whiteboards that match Excalidraw; cloud sync end-to-end encrypted by default; SVG pictures and one-click picture widths; templates; a .deb for Linux and a portable Windows build.
-  - **Self-hosting**: sync computers, phones and the web without a Quiet account, through a server in your own Cloudflare account: free, and ready in about a minute with Deploy to Cloudflare (or `quiet sync deploy`); add devices by QR code or link, and remove each on its own.
-  - **Codex and Claude plugins**: Quiet opens in Codex's side panel, editing the same documents, data tables and boards, and Ask Codex quotes a selection with its location; the Claude Code plugin brings the quiet and quiet_run tools (macOS and Linux for now).
-  - **Whiteboards**: PNG and SVG export, .excalidraw files and copy and paste with excalidraw.com; a laser pointer, paint bucket, eyedropper, draw-to-shape, grid, find on the canvas, command palette and local library; charts from pasted tables, and Mermaid flowcharts turned into board elements.
-  - **End-to-end encryption**: cloud sync now encrypts contents, file and folder names, past versions and device names on your device by default (X25519 + ML-KEM-768), with no password to set; a new device joins with Allow or a QR code, and you can export a recovery code. Update every device on the account to 0.2.8 (0.2.7 works too).
-  - **Pictures**: SVG pictures, 25% to 100% width in one click and a default width for new ones; several pictures at once form a small gallery; Pictures and attachments lists every file and where it's used, and moves unused ones out in one go.
-  - **Templates**: the Templates folder of a top-level folder is your template library; New › From template fills in {{date}}, {{title}} and more, and any document can be saved as a template.
-  - **Tables and data tables**: Obsidian .base files open as tables, writing changes back to each page; a fill handle copies contents or continues a series; a data table's records show among a note's backlinks.
-  - **Search and folders**: `key:value` filters by property, and results list each document's tags; card thumbnails keep a readable text size; list view's date columns can be hidden one by one; .html files open as read-only pages.
-  - **Also**: click the comments button again to fold the pane, and the comment count jumps to the first; Go › Parent Folder (⌘↑); drag blocks into columns, and a heading with its section; line height and paragraph spacing; Open at login; a .deb for Debian and Ubuntu and a portable Windows ZIP; the web app keeps formatting when pasting; fixes on phones and for a first launch that can't write to Documents.
 - **0.2.7** (Dec 11): a system tray on Windows and Linux; Fluent 3D emoji on every desktop; a name and picture of your own; a comments pane that opens when needed, with comments on hover; a changelog with rollback; Markdown files from outside open in a tab.
 - **0.2.6** (Dec 10): a table view for folders; properties get tags, aliases and a date picker; HTML blocks and .mdx files kept as written; drag table rows and columns; better videos and pictures; zoomable Mermaid diagrams; JSON formatting; a default page width; many fixes.
 - **0.2.5** (Dec 9): a simpler Settings › Sync, conflicts found and settled in one place, version history with who made each change, and faster sync.
