@@ -19,7 +19,9 @@ jobs:
   windows-portable:
     name: Windows x64 portable build
     runs-on: windows-2022
-    timeout-minutes: 90
+    # 便携包用 `dist` profile(fat LTO, codegen-units 1)单独全量重编译一次,
+    # 加上 check.py --full 的 release 测试/clippy,90 分钟不够;实测打包阶段还要 ~40 分钟。
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
