@@ -81,7 +81,7 @@ static LAST: std::sync::Mutex<Option<web_time::Instant>> = std::sync::Mutex::new
 /// it was counted less than half an hour ago.
 /// 便携版定制: 匿名使用统计整体停用,不再计数也不向 telemetry.quiet.md 发送。
 pub fn opened() {
-    return;
+    // 便携版定制: 匿名使用统计整体停用,不再计数也不向 telemetry.quiet.md 发送。
 }
 
 #[allow(dead_code)]

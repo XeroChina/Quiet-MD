@@ -6,6 +6,9 @@
 //! A count that changes the wording is written `{n|one:# ملف|two:ملفان|other:# ملف}`:
 //! the CLDR plural category of the value picks a form (`other` when none
 //! fits), and `#` stands for the value.
+// 便携版定制: 只剩中英,非 wasm 平台上 web 翻译引擎(refill/fill/pieces/plural…)与精简桩函数无人调用。
+// 它们是 wasm web 端的完整逻辑,保留在此供 web 构建使用;非 wasm 上允许其为死代码。
+#![allow(dead_code)]
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// `ALL` keeps the variants' order: `LANG` holds a variant's index in it. Chinese strings are the keys:
@@ -264,7 +267,6 @@ fn plural(lang: Lang, forms: &str, value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use fdl_core::vfs::PathExt as _;
     use super::*;
 
     #[test]

@@ -540,7 +540,7 @@ pub fn load() {
     apply(p);
 }
 
-/// #771 settle_usage_stats / keep_usage_stats: 便携版已删除(统计整体停用,load 里强制回退)。
+// 便携版: settle_usage_stats / keep_usage_stats 已删除(统计整体停用,load 里强制回退)。
 
 /// The top-level folder whose look is in use: the one in front, when a top-level folder is open.
 fn look_dir() -> Option<std::path::PathBuf> {
