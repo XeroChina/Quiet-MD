@@ -217,7 +217,8 @@ fn menu_bar(markdown: bool) -> Vec<Menu> {
         Menu {
             name: {
                 use crate::l10n::Lang as L;
-                match crate::l10n::lang() { L::Zh => "显示", L::ZhTw => "顯示", L::En => "View", L::Ja => "表示", L::Ko => "보기", L::Fr => "Présentation", L::Es => "Visualización", L::Ar => "عرض", L::Tr => "Görüntü", L::Vi => "Xem" }.into()
+                // 便携版定制: 只剩中英,系统 View 菜单名按中英两语。
+                match crate::l10n::lang() { L::Zh => "显示", L::En => "View" }.into()
             },
             items: vec![
                 MenuItem::action(tr("放大", "Zoom In"), crate::shell::ZoomInText),
