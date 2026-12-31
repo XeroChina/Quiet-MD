@@ -60,6 +60,7 @@ try {
     New-Item -ItemType Directory -Force $stage | Out-Null
     Copy-Item target/dist/quiet_md.exe $stage -Force
     Copy-Item target/dist/quiet_shim.exe (Join-Path $stage 'quiet.exe') -Force
+    if ($Portable) { Copy-Item target/dist/quiet_md_launcher.exe $stage -Force }
     if (!$env:VCToolsRedistDir) { throw 'Run from a Visual Studio developer shell to locate the C++ runtime' }
     $runtime = Get-ChildItem (Join-Path $env:VCToolsRedistDir 'x64/Microsoft.VC*.CRT/vcruntime140.dll') | Select-Object -First 1
     if (!$runtime) { throw 'The redistributable x64 vcruntime140.dll was not found' }
