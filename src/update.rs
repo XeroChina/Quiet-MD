@@ -14,6 +14,10 @@
 //! the files the installer unpacked ahead (Windows; the installer itself, silently,
 //! when that cannot be done), or replaces the AppImage (Linux), then restarts.
 //!
+//! 便携版定制: 本模块整体停用(init 为空),整个模块的函数大多不再被调用。
+//! 保留代码以免大面积改动引用,统一用 allow(dead_code) 压住 clippy。
+#![allow(dead_code)]
+//!
 //! Staging (`updates/<version>/`): the verified package and its manifest stay
 //! across launches, so a later launch shows the pill at once, even offline,
 //! and nothing downloads twice; a launch removes versions it no longer needs.
@@ -133,39 +137,10 @@ fn backoff(failures: u32) -> Duration {
 }
 
 /// Starts the periodic check, and shows a package an earlier launch staged.
+/// 便携版定制: 自动检查、staged 包恢复、强制更新策略(policy)全部停用——
+/// 不再向 download.quiet.md 发任何请求。保留 global 状态以免引用它的 UI 编译报错。
 pub fn init(cx: &mut App) {
     cx.set_global(Updater { state: State::Idle, last: None, next: None, failures: 0, busy: false, forced: None, policy_last: None, policy_busy: false });
-    let staged = cx.background_executor().spawn(async { if !supported() { return None } tidy(); staged() });
-    cx.spawn(async move |cx| {
-        let Some((m, path)) = staged.await else { return };
-        cx.update(|cx| if matches!(state(cx), State::Idle | State::Current) && !cx.global::<Updater>().busy { set(State::Ready(m.clone(), path), cx); offer(&m, cx) });
-    }).detach();
-    // #497: both are due every ten minutes at the soonest (`backoff`, POLICY_RETRY), so a look every
-    // five is enough; coming forward also looks (`check_if_stale`).
-    // A look that took far longer by the wall clock than by the timer slept through a sleep of the
-    // computer (the monotonic clock stops in it, `next` with it): look now, as on waking.
-    cx.spawn(async |cx| {
-        cx.background_executor().timer(Duration::from_secs(10)).await;
-        let mut wall = web_time::SystemTime::now();
-        loop {
-            let woke = woke(wall.elapsed().ok());
-            wall = web_time::SystemTime::now();
-            cx.update(|cx| if crate::prefs::prefs().auto_update && (due(cx) || woke && !cx.global::<Updater>().busy) { check(false, cx) });
-            cx.background_executor().timer(scaled(LOOK_EVERY)).await;
-        }
-    }).detach();
-    #[cfg(target_os = "macos")]
-    cx.background_executor().spawn(async { tidy_renamed() }).detach();
-    #[cfg(target_os = "windows")]
-    std::thread::spawn(tidy_moved_aside);
-    // The policy, while 自动检查更新 is on (#771): soon after launch, then whenever it is due.
-    cx.spawn(async |cx| {
-        cx.background_executor().timer(Duration::from_secs(3)).await;
-        loop {
-            cx.update(|cx| if policy_due(cx) { check_policy(cx) });
-            cx.background_executor().timer(LOOK_EVERY).await;
-        }
-    }).detach();
 }
 
 /// The wall clock moved this much over one look's timer: the computer slept in between.
@@ -474,7 +449,7 @@ impl Forced {
     /// interfaces, English otherwise), or the other one when that is empty.
     pub fn message(&self) -> Option<&str> {
         use crate::l10n::Lang;
-        let zh = matches!(crate::l10n::lang(), Lang::Zh | Lang::ZhTw);
+        let zh = matches!(crate::l10n::lang(), Lang::Zh);
         let (a, b) = if zh { (&self.message_zh, &self.message_en) } else { (&self.message_en, &self.message_zh) };
         [a, b].into_iter().map(|s| s.trim()).find(|s| !s.is_empty())
     }

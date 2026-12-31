@@ -4,11 +4,7 @@
 use std::fmt::Write;
 use std::path::Path;
 
-// The interface's other languages (src/l10n/): compiled in everywhere but the web, where each is a
-// file of its own beside the page, fetched for the language in use (src/l10n.rs `load`).
-#[allow(dead_code)]
-#[path = "src/l10n/strings/mod.rs"]
-mod strings;
+// 便携版定制: 非中英语言的翻译表(src/l10n/strings)已删除,build 不再挂载 strings 模块。
 
 fn main() {
     // `cfg(mobile)`: a phone or tablet build (iOS, Android), for what both have in common.
@@ -43,7 +39,8 @@ fn main() {
     if web { guides_bundle(words, &pictures); }
     embed("assets", "assets.rs", &skip, late, pictures);
     println!("cargo:rerun-if-changed=src/l10n");
-    if web { let lists: Vec<(&str, Vec<(&str, &str)>)> = strings::LANGS.iter().enumerate().map(|(i, code)| (*code, strings::of(i).collect())).collect(); languages(&lists.iter().map(|(c, l)| (*c, l.as_slice())).collect::<Vec<_>>()); }
+    // 便携版定制: 只剩中英,web 不再写 l10n-<code>.bin 翻译表(strings::LANGS 已删)。
+    if web { languages(&[]); }
     // rc.exe comes with the MSVC toolchain; the windows-gnu target is only type-checked (CI's quick job), never shipped.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") { windows_resources(); }
 }
@@ -88,6 +85,8 @@ END
     let status = std::process::Command::new("rc.exe").arg("/nologo").arg("/fo").arg(&resource).arg(&source).status().expect("Windows SDK rc.exe is required; build from a Visual Studio developer shell");
     assert!(status.success(), "Windows resource compilation failed");
     println!("cargo:rustc-link-arg-bin=quiet_md={}", resource.display());
+    // 启动器放在解压目录的根,同样带上图标,省得资源管理器里是一个空白图标。
+    println!("cargo:rustc-link-arg-bin=quiet_md_launcher={}", resource.display());
 }
 
 /// Files under assets/ the binary never reads: source art, the preview's dev

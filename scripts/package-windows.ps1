@@ -2,7 +2,12 @@ param(
     [string]$Iscc = 'ISCC.exe',
     [string]$CertificateThumbprint,
     [string]$TimestampUrl = 'http://time.certum.pl',
-    [string]$SignTool = 'signtool.exe'
+    [string]$SignTool = 'signtool.exe',
+    # 便携版: 根目录是启动器 `quiet_md.exe` 与 `portable` 标记,程序本体在 `Program/`,
+    # 用户文件在 `Data/`(crates/core/src/app_dirs.rs)。
+    [switch]$Portable,
+    # 跳过 Inno Setup,只产便携 ZIP(CI 用)。
+    [switch]$SkipInstaller
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -35,8 +40,13 @@ try {
     $google = $env:QUIET_GOOGLE_DESKTOP_SECRET
     if (!$google -and !$env:CI) { throw 'Set QUIET_GOOGLE_DESKTOP_SECRET (Google sign-in) before packaging a release' }
     # quiet.exe is crates/cli-shim, which runs quiet_md.exe as the command line (src/main.rs `cli_args`).
+    # 便携版还构建根启动器 quiet_md_launcher(src/launcher/main.rs)。
     & cargo build --profile dist --locked -p quiet_md -p quiet_cli_shim
     if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
+    if ($Portable) {
+        & cargo build --profile dist --locked --bin quiet_md_launcher
+        if ($LASTEXITCODE -ne 0) { throw 'Launcher build failed' }
+    }
     if ($google) {
         foreach ($exe in 'quiet_md.exe') {
             # Every 8-byte piece, not the whole string: an x86_64 build may make it from 8-byte immediates.
@@ -57,53 +67,69 @@ try {
     foreach ($runtimeName in $runtimeNames) {
         Copy-Item (Join-Path $runtime.DirectoryName $runtimeName) $stage -Force
     }
-    $compilerArgs = @("/DAppVersion=$version", "/DAppSource=$stage", "/O$stage")
-    if ($signed) {
-        $signScript = Join-Path $PSScriptRoot 'sign-windows-file.ps1'
-        foreach ($exe in 'quiet_md.exe', 'quiet.exe') {
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $signScript -FilePath "$stage/$exe" -CertificateThumbprint $CertificateThumbprint -TimestampUrl $TimestampUrl -SignTool $SignTool
-            if ($LASTEXITCODE -ne 0) { throw "Signing $exe failed" }
+    if (!$SkipInstaller) {
+        $compilerArgs = @("/DAppVersion=$version", "/DAppSource=$stage", "/O$stage")
+        if ($signed) {
+            $signScript = Join-Path $PSScriptRoot 'sign-windows-file.ps1'
+            foreach ($exe in 'quiet_md.exe', 'quiet.exe') {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $signScript -FilePath "$stage/$exe" -CertificateThumbprint $CertificateThumbprint -TimestampUrl $TimestampUrl -SignTool $SignTool
+                if ($LASTEXITCODE -ne 0) { throw "Signing $exe failed" }
+            }
+            # Inno expands $q/$f itself; escape literal dollar signs in local paths.
+            $ps = (Get-Command powershell.exe -CommandType Application).Source.Replace('$', '$$')
+            $scriptPath = $signScript.Replace('$', '$$')
+            $toolPath = $SignTool.Replace('$', '$$')
+            $signCommand = '$q{0}$q -NoProfile -ExecutionPolicy Bypass -File $q{1}$q -CertificateThumbprint {2} -TimestampUrl $q{3}$q -SignTool $q{4}$q -FilePath $f' -f $ps, $scriptPath, $CertificateThumbprint, $TimestampUrl, $toolPath
+            $compilerArgs += @('/DSigned', "/Squietmd=$signCommand")
         }
-        # Inno expands $q/$f itself; escape literal dollar signs in local paths.
-        $ps = (Get-Command powershell.exe -CommandType Application).Source.Replace('$', '$$')
-        $scriptPath = $signScript.Replace('$', '$$')
-        $toolPath = $SignTool.Replace('$', '$$')
-        $signCommand = '$q{0}$q -NoProfile -ExecutionPolicy Bypass -File $q{1}$q -CertificateThumbprint {2} -TimestampUrl $q{3}$q -SignTool $q{4}$q -FilePath $f' -f $ps, $scriptPath, $CertificateThumbprint, $TimestampUrl, $toolPath
-        $compilerArgs += @('/DSigned', "/Squietmd=$signCommand")
-    }
-    & $Iscc @compilerArgs packaging/windows/quiet-md.iss
-    if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
-    $name = "quiet-md-$version-windows-x64-setup.exe"
-    $installer = Join-Path $stage $name
-    if ($signed) {
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $signScript -VerifyOnly -FilePath $installer -CertificateThumbprint $CertificateThumbprint -TimestampUrl $TimestampUrl -SignTool $SignTool
-        if ($LASTEXITCODE -ne 0) { throw 'Installer signature verification failed' }
-    }
-    $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
-    [System.IO.File]::WriteAllText("$installer.sha256", "$hash  $name`n", [System.Text.Encoding]::ASCII)
-    Copy-Item $installer, "$installer.sha256" $output -Force
-    # The portable ZIP (#565): the same signed programs, run where they are unpacked; portable.txt keeps
-    # settings, the folder list, logs and caches in a data folder beside them (crates/core/src/app_dirs.rs).
-    # It doesn't update itself (update.rs: no uninstaller beside it); a newer ZIP unpacks over it.
-    $zipName = "quiet-md-$version-windows-x64-portable.zip"
-    $zipStage = Join-Path $stage 'portable'
-    New-Item -ItemType Directory -Force $zipStage | Out-Null
-    Copy-Item "$stage/quiet_md.exe", "$stage/quiet.exe", "$stage/vcruntime140.dll", "$stage/vcruntime140_1.dll", LICENSE, THIRD_PARTY.md $zipStage -Force
-    $marker = "Quiet keeps its settings, folder list, logs and caches in the data folder beside this file,`r`nnot in AppData. Delete this file to use AppData instead.`r`n"
-    [System.IO.File]::WriteAllText((Join-Path $zipStage 'portable.txt'), $marker, [System.Text.Encoding]::ASCII)
-    $zip = Join-Path $output $zipName
-    Remove-Item $zip -Force -ErrorAction SilentlyContinue
-    Compress-Archive -Path (Join-Path $zipStage '*') -DestinationPath $zip
-    $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
-    try {
-        foreach ($runtimeName in $runtimeNames) {
-            if (!$archive.GetEntry($runtimeName)) { throw "Portable ZIP missing $runtimeName" }
+        & $Iscc @compilerArgs packaging/windows/quiet-md.iss
+        if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
+        $name = "quiet-md-$version-windows-x64-setup.exe"
+        $installer = Join-Path $stage $name
+        if ($signed) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $signScript -VerifyOnly -FilePath $installer -CertificateThumbprint $CertificateThumbprint -TimestampUrl $TimestampUrl -SignTool $SignTool
+            if ($LASTEXITCODE -ne 0) { throw 'Installer signature verification failed' }
         }
-    } finally { $archive.Dispose() }
-    $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-    [System.IO.File]::WriteAllText("$zip.sha256", "$zipHash  $zipName`n", [System.Text.Encoding]::ASCII)
+        $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+        [System.IO.File]::WriteAllText("$installer.sha256", "$hash  $name`n", [System.Text.Encoding]::ASCII)
+        Copy-Item $installer, "$installer.sha256" $output -Force
+        Write-Output "$mode installer: $(Join-Path $output $name)"
+    }
     # Debug symbols for the logged panic addresses; kept, not published.
     Copy-Item target/dist/quiet_md.pdb (Join-Path $output "quiet-md-$version-windows-x64.pdb") -Force
-    Write-Output "$mode installer: $(Join-Path $output $name)"
-    Write-Output "$mode portable: $zip"
+    if ($Portable) {
+        # 便携版: 根目录是启动器 `quiet_md.exe` 和空的 `portable` 标记,程序本体与运行库在
+        # `Program/`,用户文件都在 `<根>/Data`(crates/core/src/app_dirs.rs)。
+        $pkg = Join-Path $output ([guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force (Join-Path $pkg 'Program') | Out-Null
+        Copy-Item (Join-Path $stage 'quiet_md_launcher.exe') (Join-Path $pkg 'quiet_md.exe') -Force
+        Copy-Item (Join-Path $stage 'quiet_md.exe') (Join-Path $pkg 'Program/quiet_md.exe') -Force
+        Copy-Item (Join-Path $stage 'quiet.exe') (Join-Path $pkg 'Program/quiet.exe') -Force
+        foreach ($runtimeName in $runtimeNames) {
+            Copy-Item (Join-Path $stage $runtimeName) (Join-Path $pkg "Program/$runtimeName") -Force
+        }
+        Copy-Item LICENSE, THIRD_PARTY.md $pkg -Force
+        New-Item -ItemType File -Force (Join-Path $pkg 'portable') | Out-Null
+        $zipName = "quiet-md-$version-windows-x64-portable.zip"
+        $zip = Join-Path $output $zipName
+        Remove-Item $zip -Force -ErrorAction SilentlyContinue
+        Compress-Archive -Path (Join-Path $pkg '*') -DestinationPath $zip
+        $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+        [System.IO.File]::WriteAllText("$zip.sha256", "$zipHash  $zipName`n", [System.Text.Encoding]::ASCII)
+        Write-Output "$mode portable: $zip"
+    } else {
+        # 上游官方便携 ZIP(#565): 同目录 `portable.txt` 标记 + `data` 布局。
+        $zipName = "quiet-md-$version-windows-x64-portable.zip"
+        $zipStage = Join-Path $stage 'portable'
+        New-Item -ItemType Directory -Force $zipStage | Out-Null
+        Copy-Item "$stage/quiet_md.exe", "$stage/quiet.exe", "$stage/vcruntime140.dll", "$stage/vcruntime140_1.dll", LICENSE, THIRD_PARTY.md $zipStage -Force
+        $marker = "Quiet keeps its settings, folder list, logs and caches in the data folder beside this file,`r`nnot in AppData. Delete this file to use AppData instead.`r`n"
+        [System.IO.File]::WriteAllText((Join-Path $zipStage 'portable.txt'), $marker, [System.Text.Encoding]::ASCII)
+        $zip = Join-Path $output $zipName
+        Remove-Item $zip -Force -ErrorAction SilentlyContinue
+        Compress-Archive -Path (Join-Path $zipStage '*') -DestinationPath $zip
+        $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+        [System.IO.File]::WriteAllText("$zip.sha256", "$zipHash  $zipName`n", [System.Text.Encoding]::ASCII)
+        Write-Output "$mode portable: $zip"
+    }
 } finally { Pop-Location }

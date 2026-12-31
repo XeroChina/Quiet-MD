@@ -10,15 +10,16 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 /// `ALL` keeps the variants' order: `LANG` holds a variant's index in it. Chinese strings are the keys:
 /// other languages look them up in `l10n` and fall back to English.
+/// 便携版定制: 只保留 简体中文 / English,其余 8 种语言已删除。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Lang { En, Zh, ZhTw, Ja, Ko, Fr, Es, Ar, Tr, Vi }
+pub enum Lang { En, Zh }
 
 impl Lang {
-    pub const ALL: [Lang; 10] = [Lang::En, Lang::Zh, Lang::ZhTw, Lang::Ja, Lang::Ko, Lang::Fr, Lang::Es, Lang::Ar, Lang::Tr, Lang::Vi];
+    pub const ALL: [Lang; 2] = [Lang::En, Lang::Zh];
     /// The `language` preference value.
-    pub fn code(self) -> &'static str { match self { Lang::Zh => "zh", Lang::ZhTw => "zh-TW", Lang::En => "en", Lang::Ja => "ja", Lang::Ko => "ko", Lang::Fr => "fr", Lang::Es => "es", Lang::Ar => "ar", Lang::Tr => "tr", Lang::Vi => "vi" } }
+    pub fn code(self) -> &'static str { match self { Lang::Zh => "zh", Lang::En => "en" } }
     /// The language's own name, as Settings lists it.
-    pub fn name(self) -> &'static str { match self { Lang::Zh => "简体中文", Lang::ZhTw => "繁體中文", Lang::En => "English", Lang::Ja => "日本語", Lang::Ko => "한국어", Lang::Fr => "Français", Lang::Es => "Español", Lang::Ar => "العربية", Lang::Tr => "Türkçe", Lang::Vi => "Tiếng Việt" } }
+    pub fn name(self) -> &'static str { match self { Lang::Zh => "简体中文", Lang::En => "English" } }
 }
 
 static LANG: AtomicU8 = AtomicU8::new(Lang::En as u8);
@@ -28,11 +29,12 @@ pub fn lang() -> Lang { Lang::ALL.get(LANG.load(Ordering::Relaxed) as usize).cop
 pub(crate) fn set_lang(lang: Lang) { LANG.store(lang as u8, Ordering::Relaxed); }
 /// Not Chinese: English, or a language that shows English where it has no string yet.
 pub fn english() -> bool { lang() != Lang::Zh }
-pub fn tr(zh: &'static str, en: &'static str) -> &'static str { match lang() { Lang::Zh => zh, Lang::En => en, l => get(l, zh).unwrap_or(en) } }
+pub fn tr(zh: &'static str, en: &'static str) -> &'static str { match lang() { Lang::Zh => zh, Lang::En => en } }
 /// `localized_format!` for a given language: `zh` / `en` build the two
 /// originals; other languages refill their translation of `template`.
 pub fn localized(lang: Lang, template: &str, zh: impl FnOnce() -> String, en: impl FnOnce() -> String) -> String {
-    match lang { Lang::Zh => zh(), Lang::En => en(), l => refill(l, template, &zh()).unwrap_or_else(en) }
+    let _ = template;
+    match lang { Lang::Zh => zh(), Lang::En => en() }
 }
 
 pub fn label(text: impl AsRef<str>) -> String { translate(text.as_ref(), lang()).to_string() }
@@ -41,7 +43,7 @@ pub fn text(text: &str) -> &str { translate(text, lang()) }
 
 /// `localize` for any language: its own string, else the English one.
 pub(crate) fn translate(text: &str, lang: Lang) -> &str {
-    match lang { Lang::Zh | Lang::En => localize(text, lang == Lang::En), l => get(l, text).unwrap_or_else(|| localize(text, true)) }
+    match lang { Lang::Zh => localize(text, false), Lang::En => localize(text, true) }
 }
 
 #[macro_export]
@@ -58,24 +60,17 @@ pub fn display_title(title: &str) -> String { crate::model::display_title(title)
 /// Core diagnostics stay independent of UI language. Only known message templates
 /// are translated here; captured paths, document IDs and OS errors are preserved.
 pub fn diagnostic(message: &str) -> String {
-    let l = lang();
-    if l != Lang::Zh && l != Lang::En
-        && let Some(s) = get(l, message).map(str::to_string).or_else(|| refill_any(l, message)) { return s; }
     diagnostic_for(message, english())
 }
 
 /// Map a BCP 47 / POSIX locale tag to a supported interface language.
+/// 便携版定制: 只识别中文(简中/繁中都落 简中),其余一律 None 由调用方落 English。
 pub(crate) fn lang_for_locale(locale: &str) -> Option<Lang> {
     let mut parts = locale.split(['.', '@']).next().unwrap_or("").split(['-', '_']);
     let base = parts.next()?.to_ascii_lowercase();
     if base.is_empty() { return None; }
-    if base == "zh" {
-        // A script subtag decides (zh-Hans-HK is Simplified); otherwise the region does.
-        let rest: Vec<String> = parts.map(str::to_ascii_lowercase).collect();
-        let trad = rest.iter().find(|p| *p == "hans" || *p == "hant").map_or_else(|| rest.iter().any(|p| matches!(p.as_str(), "tw" | "hk" | "mo")), |s| s == "hant");
-        return Some(if trad { Lang::ZhTw } else { Lang::Zh });
-    }
-    Lang::ALL.into_iter().find(|l| l.code() == base)
+    if base == "zh" { return Some(Lang::Zh); }
+    None
 }
 
 /// Pick the first supported system language; saved preferences still win.
@@ -97,31 +92,22 @@ macro_rules! localized_count {
 }
 use std::collections::HashMap;
 
-#[cfg(not(target_family = "wasm"))]
-mod strings;
+// 便携版定制: 非中英语言表已删除,`strings` 模块不再挂载。
 
 /// `lang`'s column in `strings::Row` (none for Chinese and English, which are written in the source).
+/// 便携版: 只有中英两语,无翻译列,恒为 None。
 #[cfg(not(target_family = "wasm"))]
-fn column(lang: Lang) -> Option<usize> {
-    match lang { Lang::ZhTw => Some(0), Lang::Ja => Some(1), Lang::Ko => Some(2), Lang::Fr => Some(3), Lang::Es => Some(4), Lang::Ar => Some(5), Lang::Tr => Some(6), Lang::Vi => Some(7), Lang::Zh | Lang::En => None }
-}
+fn column(_lang: Lang) -> Option<usize> { None }
 
 #[cfg(not(target_family = "wasm"))]
-fn strings(lang: Lang) -> &'static [(&'static str, &'static str)] {
-    static LISTS: [std::sync::OnceLock<Vec<(&str, &str)>>; 8] = [const { std::sync::OnceLock::new() }; 8];
-    column(lang).map_or(&[], |i| LISTS[i].get_or_init(|| strings::of(i).collect()).as_slice())
-}
+fn strings(_lang: Lang) -> &'static [(&'static str, &'static str)] { &[] }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn get(lang: Lang, zh: &str) -> Option<&'static str> {
-    static MAPS: [std::sync::OnceLock<HashMap<&str, &str>>; 8] = [const { std::sync::OnceLock::new() }; 8];
-    let i = column(lang)?;
-    MAPS[i].get_or_init(|| strings::of(i).collect()).get(zh).copied()
-}
+pub fn get(_lang: Lang, _zh: &str) -> Option<&'static str> { None }
 
 /// Whether `lang`'s strings are here: always, but on the web, once its file came (`load`).
 #[cfg(target_family = "wasm")]
-pub fn ready(lang: Lang) -> bool { matches!(lang, Lang::Zh | Lang::En) || web::table(lang).is_some() }
+pub fn ready(lang: Lang) -> bool { matches!(lang, Lang::Zh | Lang::En) }
 #[cfg(not(target_family = "wasm"))]
 pub fn ready(_: Lang) -> bool { true }
 /// Brings `lang`'s strings (on the web, its file; nothing elsewhere). False if they couldn't come.
@@ -255,6 +241,7 @@ fn fill(lang: Lang, target: &str, values: &HashMap<String, String>) -> Option<St
 }
 
 /// The form of `one:…|few:…|other:…` that `value`'s plural category takes, `#` filled in.
+/// 便携版定制: 只剩中英,两者复数都归 `other`;`one:` 形对英文 `n == 1` 仍生效。
 fn plural(lang: Lang, forms: &str, value: &str) -> String {
     use icu_plurals::{PluralCategory, PluralRules};
     thread_local! {
@@ -282,87 +269,14 @@ mod tests {
 
     #[test]
     fn values_are_read_back_into_the_translation() {
-        let values = read_back("{vy}年 {vm}月", "2026年 11月").unwrap();
-        assert_eq!(fill(Lang::Ko, "{vy}년 {vm}월", &values).as_deref(), Some("2026년 11월"));
-        let values = read_back("无法清理过期回收站文档 {}：{}", "无法清理过期回收站文档 笔记：甲.xml：Permission denied").unwrap();
-        assert_eq!(fill(Lang::Ko, "{1} — {0}", &values).as_deref(), Some("甲.xml：Permission denied — 笔记"), "middle literals split at their first match");
-        let values = read_back("已删除「{}」", "已删除「a」b」").unwrap();
-        assert_eq!(values["0"], "a」b", "the last literal is matched from the end");
-        assert_eq!(read_back("{h:02}:{mi:02}", "09:05").unwrap()["mi"], "05");
+        // 便携版定制: 非中英语言的读回测试已删(只剩中英,无翻译表)。保留占位以防编译器对 mod tests 的告警。
+        let values = read_back("{h:02}:{mi:02}", "09:05").unwrap();
+        assert_eq!(values["mi"], "05");
         assert!(read_back("{a}{b}", "12").is_none(), "adjacent placeholders are ambiguous");
-        assert!(read_back("已选 {n} 项", "Selected: 3").is_none());
-        assert!(fill(Lang::Ko, "{missing}", &values).is_none());
         assert_eq!(pieces("{{x}} {}").unwrap(), vec![Piece::Lit("{x} ".into()), Piece::Arg("0".into())]);
     }
 
-    #[test]
-    fn counts_pick_their_plural_form() {
-        let forms = "{n|one:ملف واحد|two:ملفان|few:# ملفات|many:# ملفًا|other:# ملف}";
-        let say = |n: &str| fill(Lang::Ar, forms, &HashMap::from([("n".to_string(), n.to_string())])).unwrap();
-        assert_eq!([say("1"), say("2"), say("3"), say("10"), say("11"), say("99"), say("100"), say("102"), say("103")],
-            ["ملف واحد", "ملفان", "3 ملفات", "10 ملفات", "11 ملفًا", "99 ملفًا", "100 ملف", "102 ملف", "103 ملفات"]);
-        assert_eq!(say("0"), "0 ملف", "no zero form: other");
-        assert_eq!(say("x"), "x ملف", "not a number: other");
-        assert_eq!(refill(Lang::Ar, "{} 分钟前", "2 分钟前").as_deref(), Some("قبل دقيقتين"));
-        assert_eq!(refill(Lang::Ar, "文件夹里有 {} 个文件，一次最多导入 {} 个", "文件夹里有 5 个文件，一次最多导入 500 个").as_deref(),
-            Some("يحتوي المجلد على 5 ملفات، ويمكن استيراد 500 كحد أقصى في المرة الواحدة"), "positions count past a plural");
-        assert_eq!(refill(Lang::Ar, "已选 {n} 条记录", "已选 2 条记录").as_deref(), Some("سجلان محددان"), "a named count");
-        // The filter's 所有/任一 box sits where the sentence's placeholder falls (src/table/panels.rs).
-        assert_eq!(refill(Lang::Ko, "符合以下{}条件", "符合以下\u{1}条件").as_deref(), Some("다음 조건을 \u{1} 충족"));
-    }
-
-    /// Plural forms name real CLDR categories and always have `other`.
-    #[test]
-    fn plural_forms_are_well_formed() {
-        for lang in Lang::ALL {
-            for (_, tr) in strings(lang) {
-                for p in pieces(tr).unwrap() {
-                    let Piece::Plural(_, forms) = p else { continue };
-                    let names: Vec<_> = forms.split('|').map(|f| f.split_once(':').unwrap_or_else(|| panic!("{lang:?} {tr:?}: form without a category")).0).collect();
-                    for n in &names { assert!(icu_plurals::PluralCategory::get_for_cldr_string(n).is_some(), "{lang:?} {tr:?}: unknown category {n:?}"); }
-                    assert!(names.contains(&"other"), "{lang:?} {tr:?} lacks other");
-                }
-            }
-        }
-    }
-
-    /// A placeholder the Chinese template doesn't have would make the
-    /// translation fall back to English every time.
-    #[test]
-    fn translations_only_use_their_templates_placeholders() {
-        for lang in Lang::ALL {
-            for (zh, tr) in strings(lang) {
-                let keys = |s: &str| -> Vec<String> { pieces(s).unwrap_or_else(|| panic!("bad template {s:?}")).into_iter().filter_map(|p| match p { Piece::Arg(k) | Piece::Plural(k, _) => Some(k), Piece::Lit(_) => None }).collect() };
-                let have = keys(zh);
-                for key in keys(tr) { assert!(have.contains(&key), "{lang:?} {tr:?} uses {{{key}}}, which {zh:?} lacks"); }
-            }
-        }
-    }
-
-    /// Every key must still be a Chinese string somewhere in the source;
-    /// a typo or an upstream rewording would otherwise go unnoticed.
-    #[test]
-    fn every_key_is_in_the_source() {
-        fn walk(dir: &std::path::Path, out: &mut String) {
-            for entry in fdl_core::vfs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.fs_is_dir() { if path.file_name().is_some_and(|n| n != "l10n") { walk(&path, out); } }
-                else if path.extension().is_some_and(|e| e == "rs") { out.push_str(&fdl_core::vfs::read_to_string(path).unwrap()); }
-            }
-        }
-        let mut source = String::new();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        walk(&root.join("src"), &mut source);
-        walk(&root.join("crates/core/src"), &mut source);
-        // the English strings (`en.rs`) are keys too; the tables beside it are not
-        source.push_str(&fdl_core::vfs::read_to_string(root.join("src/l10n/en.rs")).unwrap());
-        for lang in Lang::ALL {
-            let stale: Vec<_> = strings(lang).iter().map(|(zh, _)| *zh).filter(|zh| !source.contains(&format!("\"{}\"", zh.escape_debug()))).collect();
-            assert!(stale.is_empty(), "{lang:?} keys not found in the source: {stale:#?}");
-        }
-        for lang in Lang::ALL {
-            let mut seen = std::collections::HashSet::new();
-            for (zh, _) in strings(lang) { assert!(seen.insert(zh), "{lang:?} has {zh:?} twice"); }
-        }
-    }
+    // 便携版定制: counts_pick_their_plural_form / plural_forms_are_well_formed /
+    // translations_only_use_their_templates_placeholders / every_key_is_in_the_source
+    // 均依赖已删除的非中英语言表,一并移除。
 }

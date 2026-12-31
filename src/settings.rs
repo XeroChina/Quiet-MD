@@ -252,7 +252,8 @@ pub(crate) fn key_family(key: &str, cx: &App) -> Option<String> {
 /// for Chinese, Japanese and Korean, the Latin ones first otherwise.
 fn class_order(lang: Lang) -> [crate::font_classes::Class; 8] {
     use crate::font_classes::Class::*;
-    if matches!(lang, Lang::Zh | Lang::ZhTw | Lang::Ja | Lang::Ko) { [Hei, Song, Kai, Yuan, Mono, LatinSans, LatinSerif, Other] } else { [LatinSans, LatinSerif, Mono, Hei, Song, Kai, Yuan, Other] }
+    // 便携版定制: 只剩中英,中文(CJK)排前或拉丁排前。
+    if matches!(lang, Lang::Zh) { [Hei, Song, Kai, Yuan, Mono, LatinSans, LatinSerif, Other] } else { [LatinSans, LatinSerif, Mono, Hei, Song, Kai, Yuan, Other] }
 }
 
 /// What a row's font is (a download's from the catalog).
@@ -272,19 +273,16 @@ pub(crate) fn font_info(family: &str, dl: Option<&crate::font_downloads::Entry>)
 
 /// Folded under 其他语言和符号: symbol faces, and faces for another script
 /// than the interface's (Arabic faces stay out for the Arabic interface).
-pub(crate) fn folded(i: &crate::font_classes::Info, lang: Lang) -> bool {
-    let own = match lang { Lang::Ar => i.arabic, Lang::Ko => i.hangul, Lang::Ja => i.kana, _ => false };
-    i.symbol || i.other_lang && !own
+pub(crate) fn folded(i: &crate::font_classes::Info, _lang: Lang) -> bool {
+    // 便携版定制: 只剩中英,无阿拉伯/谚文/假名界面要排除。
+    i.symbol || i.other_lang
 }
 
 /// Within a section, what suits the interface language first.
 fn rank(i: &crate::font_classes::Info, lang: Lang) -> u8 {
     match lang {
         Lang::Zh => if i.simplified() { 0 } else if i.han > 0.2 { 1 } else { 2 },
-        Lang::ZhTw => if i.trad { 0 } else { 1 },
-        Lang::Ja => if i.kana { 0 } else { 1 },
-        Lang::Ko => if i.hangul { 0 } else { 1 },
-        _ => if i.latin { 0 } else { 1 },
+        Lang::En => if i.latin { 0 } else { 1 },
     }
 }
 
@@ -344,11 +342,8 @@ fn arrange(term: &str, others: bool, families: &[String], downloads: &[&'static 
 /// A row's sample, in the interface language.
 pub(crate) fn font_sample() -> &'static str {
     match lang() {
-        Lang::Zh | Lang::ZhTw => "永和九年 The quick brown fox",
-        Lang::Ja => "いろはにほへと The quick brown fox",
-        Lang::Ko => "다람쥐 헌 쳇바퀴 The quick brown fox",
-        Lang::Ar => "أبجد هوز The quick brown fox",
-        _ => "The quick brown fox jumps",
+        Lang::Zh => "永和九年 The quick brown fox",
+        Lang::En => "The quick brown fox jumps",
     }
 }
 

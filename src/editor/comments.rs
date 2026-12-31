@@ -755,7 +755,7 @@ impl Editor {
         div().absolute().top_0().left_0().right_0().h(px(HEAD)).pl(px(PAD)).pr(px(PAD - 4.)).flex().items_center()
             .bg(pane_ground())
             .child(div().flex_1().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(color::foreground())
-                .child(if matches!(crate::l10n::lang(), crate::l10n::Lang::Zh | crate::l10n::Lang::ZhTw) { format!("评论（{n}）") } else { format!("{} ({n})", tr("评论", "Comments")) }))
+                .child(if matches!(crate::l10n::lang(), crate::l10n::Lang::Zh) { format!("评论（{n}）") } else { format!("{} ({n})", tr("评论", "Comments")) }))
             .child(icon_btn("cm-fold", "chevrons-right").el().children(crate::devtools::anchor_probe("cm-fold")).tip(tr("收起评论", "Hide comments"), None)
                 .on_click(cx.listener(|e, _, _, cx| { e.cm.hidden = true; e.cm.active = None; e.cm.hover = None; e.cm.menu = None; e.cm.reacting = None; cx.notify() })))
     }
@@ -843,7 +843,7 @@ impl Editor {
     fn sheet_head(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let n = self.open_comments();
         div().flex().items_center().justify_between().px(px(4.))
-            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(if matches!(crate::l10n::lang(), crate::l10n::Lang::Zh | crate::l10n::Lang::ZhTw) { format!("评论（{n}）") } else { format!("{} ({n})", tr("评论", "Comments")) }))
+            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(if matches!(crate::l10n::lang(), crate::l10n::Lang::Zh) { format!("评论（{n}）") } else { format!("{} ({n})", tr("评论", "Comments")) }))
             .child(Button::ghost("cm-sheet-close").sized(ButtonSize::Xs).icon("x")
                 .on_click(cx.listener(|e, _, _, cx| { e.cm.sheet = false; e.cm.active = None; cx.notify() })))
     }

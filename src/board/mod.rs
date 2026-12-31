@@ -259,7 +259,7 @@ impl BoardView {
         // an interface in Chinese, Japanese or Korean will likely write it: Xiaolai, the handwriting
         // font's CJK half, starts coming now, quietly, so it is there before the first such text
         // (until then that text is drawn with the system's font, #618)
-        if matches!(crate::l10n::lang(), crate::l10n::Lang::Zh | crate::l10n::Lang::ZhTw | crate::l10n::Lang::Ja | crate::l10n::Lang::Ko) {
+        if matches!(crate::l10n::lang(), crate::l10n::Lang::Zh) {
             crate::font_downloads::want(crate::font_downloads::XIAOLAI, crate::font_downloads::Mode::Fetch);
         }
         let kept = kept.filter(|k| *k.board == *board);

@@ -209,9 +209,19 @@ pub fn chosen(remembered: Option<PathBuf>, default: impl FnOnce() -> PathBuf) ->
     remembered.filter(|p| p.fs_is_absolute()).unwrap_or_else(default)
 }
 
+/// 便携版的默认库: `<标记>/Data/Quiet Notes`。`Data/quiet.md` 是日志和字体目录,
+/// Windows 大小写不敏感,只有它真的是旧便携版库(`Quiet.md`)时才沿用。
+pub fn portable_default() -> Option<PathBuf> {
+    let d = crate::app_dirs::portable()?;
+    let old = d.join(OLD_DEFAULT_NAME);
+    Some(if old.is_dir() && crate::store::Store::is_library(&old) { old } else { d.join(DEFAULT_NAME) })
+}
+
 pub fn default_dir() -> PathBuf {
     // The web build's library lives in memory (vfs).
     if cfg!(target_family = "wasm") { return PathBuf::from("/").join(DEFAULT_NAME) }
+    // 便携版:库放在 `<标记>/Data`,整目录可带走。
+    if let Some(d) = portable_default() { return d }
     default_in(&documents())
 }
 

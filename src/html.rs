@@ -909,7 +909,7 @@ mod tests {
         let h = to_html(&doc, &Options { sub_pages: &[], style: crate::themes::active() });
         assert!(h.contains(&format!("<html lang=\"{}\">", html_lang(crate::l10n::lang()))));
         assert_eq!(html_lang(crate::l10n::Lang::Zh), "zh-CN");
-        assert_eq!(html_lang(crate::l10n::Lang::Ar), "ar");
+        assert_eq!(html_lang(crate::l10n::Lang::En), "en");
         assert!(h.contains("border-inline-start:"));
         assert!(h.contains("padding-inline-start:"));
         assert!(h.contains("margin-inline-end:"));

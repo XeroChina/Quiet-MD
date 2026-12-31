@@ -1,6 +1,6 @@
 [package]
 name = "quiet_md"
-version = "0.2.19"
+version = "0.2.19-xero1"
 edition = "2024"
 description = "A fast, local-first rich text notes app for macOS and Windows, drawn with GPUI and compatible with Feishu DocxXML"
 license = "MIT"
@@ -23,6 +23,11 @@ webgl = ["gpui_platform_web/webgl"]
 embed-xiaolai = []
 # `hotpatch`: patching code into the running app on macOS (src/hotpatch.rs, scripts/hot.sh). Development only.
 hotpatch = ["fdl_core/hotpatch", "dep:subsecond", "dep:dioxus-devtools"]
+
+# 便携版的根启动器: 放在解压目录根,拉起 `Program/quiet_md.exe`(src/launcher/main.rs)。
+[[bin]]
+name = "quiet_md_launcher"
+path = "src/launcher/main.rs"
 
 # `fdl_core` is the GPUI-free document engine; plain `cargo test` covers both.
 [workspace]

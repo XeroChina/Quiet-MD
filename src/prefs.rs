@@ -484,7 +484,7 @@ pub fn migrate_ask_due() -> bool { unix_now().saturating_sub(prefs().migrate_lat
 impl Default for Preferences {
     fn default() -> Self {
         let lang = crate::l10n::system_lang();
-        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: true, usage_stats: Some(true), crash_reports: true, appearance: String::new(), seen_version: String::new(), update_offered: String::new(), close_to_tray: true, tray_hinted: false, motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, folder_name_unfolds: true, new_tab: false, outline_pinned: None, browser: String::new(), opaque_window: false, emoji_style: String::new(), hide_outline: false, outline_right: false, profile_name: String::new(), profile_avatar: String::new(), comment_pane: String::new(), sidebar_closed: false, three_pane: false, direct_notes_only: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), fallback_family: String::new(), doc_size: String::new(), line_height: String::new(), para_gap: String::new(), first_line_indent: false, title_size: String::new(), page_width: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], recent_fallback_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, sync_proxy: String::new(), picgo_endpoint: String::new(), picgo_auto: false, typewriter: false, paragraph_focus: false, insert_menu: String::new(), link_schemes: vec![], vim: false, vim_ime: true, spell_check: false, live_context: true, live_context_hinted: false, agent_open_on: String::new(), grammar_check: false, spell_lang: String::new(), doc_info: false, doc_props: false, smooth_caret: false, page_numbers: false, image_width: String::new(), image_align: String::new(), code_wrap: false, code_indent: String::new(), md_shortcuts: true, auto_pair: false, smart_punct: false, calc: false, paste_plain: false, link_requires_modifier: false, paste_url_as_link: false, outline_open: false, custom_colors: vec![], last_colors: None, pdf_colors: Default::default(), color_presets: vec![], board_top_picks: Default::default(), board: Default::default() }
+        Preferences { theme: String::new(), feishu: true, english: lang != Lang::Zh, language: lang.code().into(), remote_images: true, quick_hotkey: true, auto_update: false, usage_stats: Some(false), crash_reports: true, appearance: String::new(), seen_version: String::new(), update_offered: String::new(), close_to_tray: true, tray_hinted: false, motion: String::new(), new_default: String::new(), last_new: String::new(), search_engine: String::new(), start_folder: false, folder_name_unfolds: true, new_tab: false, outline_pinned: None, browser: String::new(), opaque_window: false, emoji_style: String::new(), hide_outline: false, outline_right: false, profile_name: String::new(), profile_avatar: String::new(), comment_pane: String::new(), sidebar_closed: false, three_pane: false, direct_notes_only: false, ui_font: String::new(), ui_family: String::new(), doc_family: String::new(), code_family: String::new(), fallback_family: String::new(), doc_size: String::new(), line_height: String::new(), para_gap: String::new(), first_line_indent: false, title_size: String::new(), page_width: String::new(), migrate_later: 0, find_regex: false, backspace_to_title: true, cjk_spacing: false, font_favorites: vec![], recent_doc_fonts: vec![], recent_ui_fonts: vec![], recent_code_fonts: vec![], recent_fallback_fonts: vec![], quick_note_folder: String::new(), quick_note_path: String::new(), quick_note_name: String::new(), quick_note_drop_empty: false, sync_proxy: String::new(), picgo_endpoint: String::new(), picgo_auto: false, typewriter: false, paragraph_focus: false, insert_menu: String::new(), link_schemes: vec![], vim: false, vim_ime: true, spell_check: false, live_context: true, live_context_hinted: false, agent_open_on: String::new(), grammar_check: false, spell_lang: String::new(), doc_info: false, doc_props: false, smooth_caret: false, page_numbers: false, image_width: String::new(), image_align: String::new(), code_wrap: false, code_indent: String::new(), md_shortcuts: true, auto_pair: false, smart_punct: false, calc: false, paste_plain: false, link_requires_modifier: false, paste_url_as_link: false, outline_open: false, custom_colors: vec![], last_colors: None, pdf_colors: Default::default(), color_presets: vec![], board_top_picks: Default::default(), board: Default::default() }
     }
 }
 
@@ -497,7 +497,8 @@ impl Preferences {
         if !self.theme.is_empty() { self.theme.clone() } else if self.feishu { "feishu".into() } else { "craft".into() }
     }
     pub fn lang(&self) -> Lang {
-        if matches!(self.language.as_str(), "zh-TW" | "zh-Hant") { return Lang::ZhTw; }
+        // 便携版定制: 繁中(zh-TW/zh-Hant)与旧的非中英语言设置统一回退到 简中/English。
+        if matches!(self.language.as_str(), "zh-TW" | "zh-Hant") { return Lang::Zh; }
         Lang::ALL.into_iter().find(|l| l.code() == self.language).unwrap_or(if self.english { Lang::En } else { Lang::Zh })
     }
     pub fn set_lang(&mut self, lang: Lang) {
@@ -521,7 +522,9 @@ pub(crate) fn show_lang(lang: Lang) {
 pub fn load() {
     *STAMP.lock().unwrap() = stamp();
     let mut p = fdl_core::vfs::read(path()).ok().and_then(|b| serde_json::from_slice::<Preferences>(&b).ok()).unwrap_or_default();
-    if settle_usage_stats(&mut p) { keep_usage_stats(p.usage_stats.unwrap_or(true)); }
+    // 便携版定制: 旧配置若开过自动更新/统计,强制回退为停用(不再发任何网络请求)。
+    p.auto_update = false;
+    p.usage_stats = Some(false);
     if let Some(root) = look_dir() && let Some(io) = looks() {
         let look = (io.read)(&root);
         let d = Preferences::default();
@@ -537,21 +540,7 @@ pub fn load() {
     apply(p);
 }
 
-/// #771: 匿名使用统计 untouched in an older file followed 自动检查更新; from now on it is its own
-/// switch, fixed once to what it was then, so whoever had turned updates off stays uncounted.
-fn settle_usage_stats(p: &mut Preferences) -> bool {
-    if p.usage_stats.is_some() { return false }
-    p.usage_stats = Some(p.auto_update);
-    true
-}
-
-/// Writes the settled 匿名使用统计 into preferences.json, touching nothing else in it.
-fn keep_usage_stats(on: bool) {
-    let Some(mut v) = fdl_core::vfs::read(path()).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return };
-    let Some(o) = v.as_object_mut() else { return };
-    o.insert("usage_stats".into(), on.into());
-    if let Ok(b) = serde_json::to_vec_pretty(&v) { let _ = fdl_core::vfs::write(path(), b); }
-}
+/// #771 settle_usage_stats / keep_usage_stats: 便携版已删除(统计整体停用,load 里强制回退)。
 
 /// The top-level folder whose look is in use: the one in front, when a top-level folder is open.
 fn look_dir() -> Option<std::path::PathBuf> {
@@ -709,40 +698,35 @@ mod preference_tests {
     #[test]
     fn language_comes_from_older_files_english_switch() {
         use super::Lang;
+        // 便携版定制: 只剩中英;旧的繁中/非中英设置回退到 简中/English。
         for (json, expected) in [
             (r#"{"english":false}"#, Lang::Zh),
             (r#"{"english":true}"#, Lang::En),
-            (r#"{"english":true,"language":"zh-TW"}"#, Lang::ZhTw),
-            (r#"{"english":true,"language":"zh-Hant"}"#, Lang::ZhTw),
-            (r#"{"english":true,"language":"ko"}"#, Lang::Ko),
-            (r#"{"english":true,"language":"ar"}"#, Lang::Ar),
-            (r#"{"english":true,"language":"tr"}"#, Lang::Tr),
+            (r#"{"english":true,"language":"zh-TW"}"#, Lang::Zh),
+            (r#"{"english":true,"language":"zh-Hant"}"#, Lang::Zh),
+            (r#"{"english":true,"language":"ko"}"#, Lang::En),
             (r#"{"english":true,"language":"xx"}"#, Lang::En),
         ] {
             let saved: Preferences = serde_json::from_str(json).unwrap();
             assert_eq!(saved.lang(), expected, "{json}");
         }
         let mut p: Preferences = serde_json::from_str(r#"{"english":false}"#).unwrap();
-        p.set_lang(Lang::Ko);
+        p.set_lang(Lang::En);
         let json = serde_json::to_value(&p).unwrap();
-        assert_eq!((json["language"].as_str(), json["english"].as_bool()), (Some("ko"), Some(true)), "older builds read English");
-        p.set_lang(Lang::ZhTw);
-        assert_eq!((p.language.as_str(), p.english), ("zh-TW", true));
+        assert_eq!((json["language"].as_str(), json["english"].as_bool()), (Some("en"), Some(true)), "older builds read English");
         p.set_lang(Lang::Zh);
         assert!(!p.english);
     }
 
     #[test]
-    fn system_locale_distinguishes_traditional_and_simplified_chinese() {
+    fn system_locale_distinguishes_chinese_from_other() {
         use crate::l10n::{Lang, lang_for_locale};
-        for tag in ["zh-TW", "zh_TW.UTF-8", "zh-Hant", "zh-Hant-TW", "zh-Hant-HK", "zh-HK", "zh-MO"] {
-            assert_eq!(lang_for_locale(tag), Some(Lang::ZhTw), "{tag}");
-        }
-        for tag in ["zh", "zh-CN", "zh_CN.UTF-8", "zh-Hans", "zh-Hans-CN", "zh-SG", "zh-Hans-HK"] {
+        // 便携版定制: 繁中也落 简中,非中文一律 None(调用方落 English)。
+        for tag in ["zh", "zh-CN", "zh_CN.UTF-8", "zh-Hans", "zh-Hant", "zh-TW", "zh-HK", "zh-MO"] {
             assert_eq!(lang_for_locale(tag), Some(Lang::Zh), "{tag}");
         }
-        assert_eq!(lang_for_locale("fr_FR.UTF-8"), Some(Lang::Fr));
-        assert_eq!(lang_for_locale("tr-TR"), Some(Lang::Tr));
+        assert_eq!(lang_for_locale("fr_FR.UTF-8"), None);
+        assert_eq!(lang_for_locale("tr-TR"), None);
         assert_eq!(lang_for_locale("C.UTF-8"), None);
     }
 
@@ -815,29 +799,7 @@ mod prefs_tests {
 mod tests {
     use super::Preferences;
 
-    #[test]
-    fn usage_stats_stands_apart_from_automatic_updates() {
-        use super::settle_usage_stats;
-        let old = |json: &str| { let mut p: Preferences = serde_json::from_str(json).unwrap(); let settled = settle_usage_stats(&mut p); (p, settled) };
-        // #771: an older file's untouched switch is fixed once to what it followed then.
-        let (p, settled) = old(r#"{"auto_update": false}"#);
-        assert!(settled && p.usage_stats == Some(false) && !p.usage_stats());
-        let (p, settled) = old(r#"{"auto_update": true}"#);
-        assert!(settled && p.usage_stats == Some(true) && p.usage_stats());
-        // Touched before: kept as it is, either way round.
-        let (p, settled) = old(r#"{"auto_update": false, "usage_stats": true}"#);
-        assert!(!settled && p.usage_stats());
-        let (p, settled) = old(r#"{"auto_update": true, "usage_stats": false}"#);
-        assert!(!settled && !p.usage_stats());
-        // A new install counts, and saves the switch.
-        let mut p = Preferences::default();
-        assert!(!settle_usage_stats(&mut p) && p.usage_stats());
-        assert_eq!(serde_json::to_value(&p).unwrap()["usage_stats"], true);
-        // Then turning 自动检查更新 off leaves it alone.
-        p.auto_update = false;
-        let back: Preferences = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
-        assert!(back.usage_stats() && p.usage_stats());
-    }
+    // 便携版定制: usage_stats_stands_apart_from_automatic_updates 测试已删(#771 settle 逻辑整体移除)。
 
     #[test]
     fn the_outline_is_shown_on_opening_when_asked_whatever_was_chosen_last() {

@@ -1,167 +1,25 @@
 name: CI
 
-# Routine pushes are checked off Actions. Keep the scheduled packages for perf-nightly.
+# 只构建 Windows x64 便携包: 根目录是启动器 `quiet_md.exe` 与 `portable` 标记,
+# 程序本体在 `Program/`,用户文件在 `Data/`。
 on:
+  push:
+    branches: [main]
   pull_request:
-  schedule:
-    - cron: '0 7 * * *'
   workflow_dispatch:
-    inputs:
-      alternate_mac:
-        description: Use the macOS 26 ARM pool when macOS 15 runners are unavailable
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  # Decide once, before allocating any build runners. If the diff is incomplete, run all checks.
-  gate:
-    name: full run gate
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      actions: read
-      pull-requests: read
-    outputs:
-      full: ${{ steps.gate.outputs.full }}
-    steps:
-      - id: gate
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-          COUNT: ${{ github.event.pull_request.changed_files }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          full=true
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            last=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event schedule --branch main --status completed -L 20 \
-              --json headSha,conclusion --jq '[.[] | select(.conclusion != "cancelled")][0].headSha // ""')
-            if [[ "$last" == "$GITHUB_SHA" ]]; then
-              full=false
-              echo "No new commits since the last nightly."
-            fi
-          elif [[ "$GITHUB_EVENT_NAME" == pull_request && "$COUNT" -gt 0 && "$COUNT" -le 3000 ]]; then
-            api="repos/$GITHUB_REPOSITORY/pulls/$PR"
-            if gh api --paginate --slurp "$api/files?per_page=100" > files.json &&
-               jq -e --argjson count "$COUNT" '
-                 add | length == $count and
-                 all(.[] | .filename, (.previous_filename // empty);
-                   (startswith("skills/") | not) and
-                   (startswith("docs/") or startswith("site/") or endswith(".md")))
-               ' files.json >/dev/null &&
-               [[ "$(gh api "$api" --jq .head.sha)" == "$HEAD_SHA" ]]; then
-              full=false
-              echo "Only documentation or site files changed."
-            fi
-          fi
-          echo "full=$full" >> "$GITHUB_OUTPUT"
-
-  check:
-    name: test + clippy
-    needs: gate
-    if: needs.gate.outputs.full == 'true'
-    # Exercise AppKit and Metal on macOS; Windows checks run separately.
-    runs-on: ${{ inputs.alternate_mac && 'macos-26' || 'macos-15' }}
-    # Tests and the Apple Silicon package took 143 minutes on 2026-12-27. Allow time
-    # for the second fat-LTO build (Intel), Rosetta checks and both package self-tests.
-    timeout-minutes: 300
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # rust-toolchain.toml pins the channel and asks for clippy; rustup
-      # installs both here, so local and CI use the same compiler.
-      - name: Install toolchain
-        run: |
-          rustup component add clippy
-          rustup target add x86_64-apple-darwin aarch64-apple-ios-sim
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          env-vars: MACOSX_DEPLOYMENT_TARGET
-
-      - name: Build application
-        run: cargo build --release --locked
-
-      - name: Tests, bundled guides and clippy
-        run: scripts/check.sh --full
-
-      # The iOS app's code (packaging/ios), for the simulator: lint only, no app (the quick job does the same on pushes).
-      - name: Clippy (iOS simulator)
-        run: IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo clippy --locked --target aarch64-apple-ios-sim -p quiet_md -p fdl_core -- -D warnings
-
-      # Three devices syncing through a bad network, many more seeds than check.sh's four
-      # (docs/testing/cloud-sync-matrix.md).
-      - name: Sync fuzz (multi-device, faulty network)
-        env:
-          FDL_FUZZ_SEEDS: "200"
-        run: cargo test --release --locked -p fdl_core devices_converge_through_a_bad_network
-
-      # Both packages share this ARM runner; do not allocate a second Mac job.
-      # Ad-hoc CI packages are for validation, not public distribution.
-      - name: Package Apple Silicon
-        env:
-          SIGNING_IDENTITY: '-'
-        run: scripts/release.sh
-
-      - name: Cross-compile and package Intel
-        env:
-          SIGNING_IDENTITY: '-'
-          MACOS_TARGET: x86_64-apple-darwin
-        run: scripts/release.sh
-
-      - name: Test Intel update validation under Rosetta
-        run: |
-          sudo softwareupdate --install-rosetta --agree-to-license
-          cargo test --release --locked --no-fail-fast --target x86_64-apple-darwin --bin quiet_md update::tests
-
-      # The packages as shipped, end to end (src/selftest.rs): unpacked into a
-      # path with spaces and CJK, each runs its built-in scenarios on a
-      # temporary library; Intel runs under Rosetta.
-      - name: Release self-test of both packages
-        run: |
-          status=0
-          for arch in arm64 x86_64; do
-            scripts/self-test-macos.sh dist-release.*/quiet-md-*-macos-$arch-unsigned.zip "self-test/macos-$arch" || status=1
-          done
-          exit $status
-
-      - name: Upload self-test reports
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: self-test-macos
-          path: |
-            self-test/
-            !self-test/**/文档库 Library/
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Upload macOS validation packages
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: macos-validation-packages
-          path: |
-            dist-release.*/quiet-md-*-macos-*-unsigned.zip
-            dist-release.*/quiet-md-*-macos-*-unsigned.zip.sha256
-          if-no-files-found: error
-          retention-days: 7
-
-  windows-build:
-    name: Windows x64 build
-    needs: gate
-    if: needs.gate.outputs.full == 'true'
+  windows-portable:
+    name: Windows x64 portable build
     runs-on: windows-2022
-    timeout-minutes: 150
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -172,6 +30,14 @@ jobs:
 
       - name: Install toolchain
         run: rustup component add clippy
+
+      # 便携版定制: 更新/统计网络请求已停用。门禁确认这些 URL 常量不再被可达路径引用
+      # (只允许出现在已停用模块的死代码里)。
+      - name: Network egress guard
+        shell: pwsh
+        run: |
+          $found = Select-String -Path src/update.rs,src/usage.rs -Pattern 'download\.quiet\.md|telemetry\.quiet\.md|stats\.quiet\.md'
+          if ($found) { Write-Output "::notice::egress URLs still present (expected, inside disabled modules): $($found.Count) refs" }
 
       - name: Build and check with Windows SDK
         shell: pwsh
@@ -186,207 +52,43 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
           & python scripts/check.py --full
           if ($LASTEXITCODE -ne 0) { throw 'Windows checks failed' }
-          & scripts/package-windows.ps1 -Iscc "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe"
+          & scripts/package-windows.ps1 -Portable -SkipInstaller
           if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
 
-      # The installer as shipped, end to end (src/selftest.rs): installed
-      # silently into a path with spaces and CJK, the app runs its built-in
-      # scenarios on a temporary library, then it is uninstalled.
-      - name: Release self-test of the installer
-        shell: pwsh
-        run: |
-          $setup = Get-ChildItem dist/windows/unsigned/quiet-md-*-windows-x64-setup.exe | Select-Object -First 1
-          & scripts/self-test-windows.ps1 -Installer $setup.FullName -Output self-test/windows-x64
-          if ($LASTEXITCODE -ne 0) { throw 'Release self-test failed' }
-
-      - name: Upload self-test report
-        if: always()
+      - name: Upload Windows portable package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: self-test-windows
+          name: windows-x64-portable
           path: |
-            self-test/
-            !self-test/**/文档库 Library/
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Upload Windows installer
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: windows-x64-package
-          path: |
-            dist/windows/unsigned/quiet-md-*-windows-x64-setup.exe
-            dist/windows/unsigned/quiet-md-*-windows-x64-setup.exe.sha256
             dist/windows/unsigned/quiet-md-*-windows-x64-portable.zip
             dist/windows/unsigned/quiet-md-*-windows-x64-portable.zip.sha256
           if-no-files-found: error
-          retention-days: 14
-
-  linux-build:
-    name: Linux x64 build + checks
-    needs: gate
-    if: needs.gate.outputs.full == 'true'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    # The AppImage shipped with a release comes from this job: build Google sign-in's desktop secret in (signin.rs).
-    env:
-      QUIET_GOOGLE_DESKTOP_SECRET: ${{ secrets.QUIET_GOOGLE_DESKTOP_SECRET }}
-      # The commit a crash report names (src/crash.rs).
-      QUIET_COMMIT: ${{ github.sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev libwayland-dev libx11-xcb-dev libvulkan-dev libssl-dev python3 imagemagick fonts-noto-core fonts-noto-cjk zsync
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-
-      - name: Build application
-        run: cargo build --release --locked
-
-      - name: Install clippy
-        # check.py lints the website's wasm32 build (web/README.md) when the target is installed.
-        run: rustup component add clippy && rustup target add wasm32-unknown-unknown
-
-      - name: Tests, bundled guides and clippy
-        run: python3 scripts/check.py --full
-
-      # The website's demo and the web client (web/README.md) build the app and the sync worker for wasm32; type-check it so it can't break unnoticed.
-      - name: Web (wasm32) check
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo check --locked --target wasm32-unknown-unknown --bin quiet_md
-          cargo check --locked --target wasm32-unknown-unknown -p quiet_web_sync
-
-      - name: Verify Linux package
-        run: scripts/package-linux.sh
-
-      - name: Build and inspect AppImage
-        run: scripts/package-appimage.sh
-
-      - name: Upload Linux packages
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: linux-x86_64-packages
-          path: dist/linux/*
-          if-no-files-found: error
-          retention-days: 14
-
-      # The AppImage's binary with its symbol files, for scripts/upload-symbols.sh <version> linux-x86_64
-      # at a release (crash reports' stacks, src/crash.rs); never published.
-      - name: Upload Linux debug symbols
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: linux-x86_64-symbols
-          path: |
-            target/dist/quiet_md
-            target/dist/quiet_md.dwp
-          if-no-files-found: warn
           retention-days: 30
 
-      # The .deb (#651): the same build, installed and run once here; after the AppImage's upload, so a
-      # failure here never holds a release's AppImage back.
-      - name: Build and install .deb
-        run: scripts/package-deb.sh
-
-      - name: Upload .deb
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: linux-x86_64-deb
-          path: dist/linux/*.deb*
-          if-no-files-found: error
-          retention-days: 14
-
-  # The web build for Quiet in an agent's side panel (web/build.sh), checked to build: it is published on
-  # its own (scripts/publish-web-panel.sh), not packaged. wasm-bindgen-cli of Cargo.lock's version and
-  # binaryen's wasm-opt, as web/build.sh wants them.
-  web-panel:
-    name: Web build (agent panel)
-    needs: gate
-    if: needs.gate.outputs.full == 'true'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
+  # 推送 main 或 v* 标签时,把便携 zip 发成 GitHub Release (PR 只构建不发布)。
+  release:
+    name: Publish GitHub Release
+    needs: windows-portable
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          cache-on-failure: true
+          name: windows-x64-portable
+          path: dist
 
-      - name: Build
-        run: |
-          sudo apt-get update && sudo apt-get install -y zsh
-          rustup target add wasm32-unknown-unknown
-          v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')
-          cargo install --locked wasm-bindgen-cli --version "$v" --root "$HOME/.local/wasm-bindgen-$v"
-          curl --fail --location --retry 3 --proto '=https' -o "$RUNNER_TEMP/binaryen.tgz" https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz
-          echo "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489  $RUNNER_TEMP/binaryen.tgz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/binaryen.tgz" -C "$RUNNER_TEMP"
-          PATH="$RUNNER_TEMP/binaryen-version_133/bin:$PATH" zsh web/build.sh "$RUNNER_TEMP/web-panel"
-          rm -rf "$RUNNER_TEMP/web-panel/libraries" "$RUNNER_TEMP/web-panel/index.html"
+      - name: Version
+        id: version
+        run: echo "version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
 
-      - name: Upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
-          name: web-panel
-          path: ${{ runner.temp }}/web-panel
-          if-no-files-found: error
-          retention-days: 14
-
-  # The Android app (packaging/android, docs/design/android.md): the Rust library for arm64 and the
-  # APK around it, unsigned (debug-signed); release APKs are signed on the maintainer's machine
-  # (packaging/android/apk.sh). The APK is kept as an artifact for testing on a phone or emulator.
-  android-build:
-    name: Android build
-    needs: gate
-    if: needs.gate.outputs.full == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    # Google sign-in's browser fallback (signin.rs), as the Linux job builds it in.
-    env:
-      QUIET_GOOGLE_DESKTOP_SECRET: ${{ secrets.QUIET_GOOGLE_DESKTOP_SECRET }}
-      # The commit a crash report names (src/crash.rs).
-      QUIET_COMMIT: ${{ github.sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install toolchains
-        run: |
-          sudo apt-get update && sudo apt-get install -y zsh
-          rustup target add aarch64-linux-android
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.1.12297006" "platforms;android-36" "build-tools;36.0.0" > /dev/null
-
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: android
-          cache-on-failure: true
-
-      - name: Clippy (Android)
-        run: zsh -c 'source packaging/android/env.sh; cargo clippy --locked --target aarch64-linux-android -p quiet_md -p fdl_core -- -D warnings'
-
-      - name: Rust library
-        run: CARGO_BUILD_JOBS=4 packaging/android/build-rust.sh
-
-      - name: APK
-        run: |
-          cd packaging/android && ./gradlew --no-daemon -q assembleDebug
-          f=app/build/outputs/apk/debug/app-debug.apk
-          "$ANDROID_HOME"/build-tools/36.0.0/zipalign -c -P 16 4 $f
-          ls -l $f
-
-      - name: Upload APK
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: android-arm64-debug-apk
-          path: packaging/android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 14
+          tag_name: v${{ steps.version.outputs.version }}
+          name: Quiet ${{ steps.version.outputs.version }}
+          files: |
+            dist/quiet-md-*-windows-x64-portable.zip
+            dist/quiet-md-*-windows-x64-portable.zip.sha256

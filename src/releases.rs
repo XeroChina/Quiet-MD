@@ -69,7 +69,7 @@ fn card_line(line: &'static str) -> Option<&'static str> {
 /// asset bundle, so an empty read is not cached.
 pub fn all() -> &'static [Release] {
     static READ: [std::sync::OnceLock<Vec<Release>>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
-    let zh = matches!(crate::l10n::lang(), crate::l10n::Lang::Zh | crate::l10n::Lang::ZhTw);
+    let zh = matches!(crate::l10n::lang(), crate::l10n::Lang::Zh);
     let slot = &READ[zh as usize];
     if let Some(cached) = slot.get() { return cached }
     let mut out: Vec<Release> = crate::assets::all()

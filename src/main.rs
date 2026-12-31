@@ -337,14 +337,14 @@ fn start(existed: bool, scripted: bool, background: bool, opening: impl FnOnce()
     if !cfg!(target_family = "wasm") { perf::timed("quick_note", || app::quick_note::install(cx, !scripted)); }
     perf::timed("menus", || app::set_menus(cx));
     app::update::host();
-    perf::timed("update.init", || update::init(cx));
+    // 便携版: 不做自动更新检查,也不读强制更新策略(#771 policy)——update::init 不再调用。
     cloud::on_ask(app::cloud::answer);
     #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
     let _ = cloud::SYNCED.set(mirror_settings::synced);
     external_link::on_follow(app::local_files::follow);
     app::Workspace::host_views();
     perf::timed("cloud.init", || cloud::init(cx));
-    perf::timed("usage.init", || usage::init(cx));
+    // 便携版: 不发匿名使用统计(telemetry.quiet.md)——usage::init 不再调用。
     perf::timed("crash.init", || crash::init(cx));
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     if !scripted { agent_connect::prefetch_panel_web(); }
@@ -433,9 +433,7 @@ fn main() {
     if std::env::args_os().nth(1).is_some_and(|a| a == quiet_pdf::worker::ARG) { return quiet_pdf::worker::main(Default::default()) }
     fdl_core::perf::mark("main");
     settings::install();
-    // The restart into an update's helper (Windows), started by the copy that quits.
-    #[cfg(windows)]
-    if let Some(rest) = std::env::args_os().nth(1).filter(|a| a == "--update-swap").map(|_| std::env::args_os().skip(2).collect::<Vec<_>>()) { std::process::exit(update::swap_main(&rest)) }
+    // 便携版不自更新,--update-swap helper 不再使用。
     #[cfg(any(target_os = "macos", windows))]
     if let Some(args) = cli_args() { quiet_cli::main(args) }
     // 打印 and 下载为 › PDF's helper on Linux (printing/webkit.rs), started by the app.

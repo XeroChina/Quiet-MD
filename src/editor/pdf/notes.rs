@@ -141,7 +141,7 @@ impl PdfView {
             }, |_, _, _, _| {}).absolute().size_full();
             body = body.child(div().absolute().left(px(PAD)).top(px(y - HEAD)).w(px(CARD_W)).child(div().relative().child(self.note_card(*id, active == Some(*id), window, cx)).child(measure)));
         }
-        let title = if matches!(crate::l10n::lang(), crate::l10n::Lang::Zh | crate::l10n::Lang::ZhTw) { format!("评论（{n}）") } else { format!("{} ({n})", tr("评论", "Comments")) };
+        let title = if matches!(crate::l10n::lang(), crate::l10n::Lang::Zh) { format!("评论（{n}）") } else { format!("{} ({n})", tr("评论", "Comments")) };
         Some(div().id("pdf-notes").relative().flex_none().h_full().w(px(COLUMN)).cursor_default().on_mouse_move(|_, _, cx| cx.stop_propagation())
             // on the column's own ground: the card open is put down
             .on_mouse_down(MouseButton::Left, cx.listener(|v, _, window, cx| { cx.stop_propagation(); window.focus(&v.focus, cx); v.close_card(cx); v.edit.picked = None; cx.notify() }))

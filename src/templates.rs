@@ -10,7 +10,7 @@ use crate::l10n::tr;
 pub(crate) fn folder_name() -> &'static str { tr("模板", "Templates") }
 
 /// Weekdays in Chinese for a Chinese interface.
-pub(crate) fn zh() -> bool { matches!(crate::l10n::lang(), crate::l10n::Lang::Zh | crate::l10n::Lang::ZhTw) }
+pub(crate) fn zh() -> bool { matches!(crate::l10n::lang(), crate::l10n::Lang::Zh) }
 
 use crate::design::MenuItem;
 use crate::entries::Entries;

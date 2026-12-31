@@ -621,65 +621,7 @@ mod tests {
         assert_eq!(time_string_for(t(2027, 1, 3, 9, 0), true, now, Lang::En), "2027-01-03 09:00");
     }
 
-    #[test]
-    fn korean_chip_text() {
-        let now = t(2026, 10, 22, 10, 0);
-        assert_eq!(time_string_for(t(2026, 10, 22, 14, 0), true, now, Lang::Ko), "오늘 14:00");
-        assert_eq!(time_string_for(t(2026, 10, 23, 0, 0), false, now, Lang::Ko), "내일");
-        assert_eq!(time_string_for(t(2026, 10, 21, 9, 5), true, now, Lang::Ko), "어제 09:05");
-        assert_eq!(time_string_for(t(2026, 10, 25, 9, 0), false, now, Lang::Ko), "이번 주 일요일");
-        assert_eq!(time_string_for(t(2026, 10, 27, 9, 0), false, now, Lang::Ko), "다음 주 화요일");
-        assert_eq!(time_string_for(t(2026, 11, 3, 9, 0), false, now, Lang::Ko), "11월 3일");
-        assert_eq!(time_string_for(t(2027, 1, 3, 9, 0), true, now, Lang::Ko), "2027년 1월 3일 09:00");
-    }
-
-    #[test]
-    fn japanese_chip_text() {
-        let now = t(2026, 10, 22, 10, 0);
-        assert_eq!(time_string_for(t(2026, 10, 23, 0, 0), false, now, Lang::Ja), "明日");
-        assert_eq!(time_string_for(t(2026, 10, 25, 9, 0), false, now, Lang::Ja), "今週日曜日");
-        assert_eq!(time_string_for(t(2026, 10, 27, 9, 0), false, now, Lang::Ja), "来週火曜日");
-        assert_eq!(time_string_for(t(2027, 1, 3, 9, 0), true, now, Lang::Ja), "2027年1月3日 09:00");
-    }
-
-    #[test]
-    fn spanish_chip_text() {
-        let now = t(2026, 10, 22, 10, 0);
-        assert_eq!(time_string_for(t(2026, 10, 25, 9, 0), false, now, Lang::Es), "Este domingo");
-        assert_eq!(time_string_for(t(2026, 10, 27, 9, 0), false, now, Lang::Es), "El próximo martes");
-        assert_eq!(time_string_for(t(2026, 11, 3, 9, 0), false, now, Lang::Es), "3/11");
-        assert_eq!(time_string_for(t(2027, 1, 3, 9, 0), true, now, Lang::Es), "3/1/2027 09:00");
-    }
-
-    #[test]
-    fn arabic_chip_text() {
-        let now = t(2026, 10, 22, 10, 0);
-        assert_eq!(time_string_for(t(2026, 10, 23, 0, 0), false, now, Lang::Ar), "غدًا");
-        assert_eq!(time_string_for(t(2026, 10, 25, 9, 0), false, now, Lang::Ar), "الأحد هذا الأسبوع");
-        assert_eq!(time_string_for(t(2026, 10, 27, 9, 0), false, now, Lang::Ar), "الثلاثاء القادم");
-        assert_eq!(time_string_for(t(2026, 11, 3, 9, 0), false, now, Lang::Ar), "3/11");
-        assert_eq!(time_string_for(t(2027, 1, 3, 9, 0), true, now, Lang::Ar), "3/1/2027 09:00");
-    }
-
-    #[test]
-    fn traditional_chinese_chip_text() {
-        let now = t(2026, 10, 22, 10, 0);
-        assert_eq!(time_string_for(t(2026, 10, 23, 0, 0), false, now, Lang::ZhTw), "明天");
-        assert_eq!(time_string_for(t(2026, 10, 25, 9, 0), false, now, Lang::ZhTw), "本週日");
-        assert_eq!(time_string_for(t(2026, 10, 27, 9, 0), false, now, Lang::ZhTw), "下週二");
-        assert_eq!(time_string_for(t(2026, 11, 3, 9, 0), false, now, Lang::ZhTw), "11月3日");
-        assert_eq!(time_string_for(t(2027, 1, 3, 9, 0), true, now, Lang::ZhTw), "2027年1月3日 09:00");
-    }
-
-    #[test]
-    fn turkish_chip_text() {
-        let now = t(2026, 10, 22, 10, 0);
-        assert_eq!(time_string_for(t(2026, 10, 23, 0, 0), false, now, Lang::Tr), "Yarın");
-        assert_eq!(time_string_for(t(2026, 10, 25, 9, 0), false, now, Lang::Tr), "Bu Pazar");
-        assert_eq!(time_string_for(t(2026, 10, 27, 9, 0), false, now, Lang::Tr), "Gelecek Salı");
-        assert_eq!(time_string_for(t(2026, 11, 3, 9, 0), false, now, Lang::Tr), "3.11");
-        assert_eq!(time_string_for(t(2027, 1, 3, 9, 0), true, now, Lang::Tr), "3.1.2027 09:00");
-    }
+    // 便携版定制: 非中英(chip_text)测试已随语言删除移除。
 
     #[test]
     fn statuses() {
