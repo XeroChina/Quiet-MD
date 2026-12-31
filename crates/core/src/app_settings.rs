@@ -211,10 +211,13 @@ pub fn chosen(remembered: Option<PathBuf>, default: impl FnOnce() -> PathBuf) ->
 
 /// 便携版的默认库: `<标记>/Data/Quiet Notes`。`Data/quiet.md` 是日志和字体目录,
 /// Windows 大小写不敏感,只有它真的是旧便携版库(`Quiet.md`)时才沿用。
+/// 便携版定制: 判"是不是库"直接查 `format.json`/旧布局(同 `Store::is_library`),
+/// 不朝上引用 store,免得 core 内部成环(见 dsm 分层检查)。
 pub fn portable_default() -> Option<PathBuf> {
     let d = crate::app_dirs::portable()?;
     let old = d.join(OLD_DEFAULT_NAME);
-    Some(if old.is_dir() && crate::store::Store::is_library(&old) { old } else { d.join(DEFAULT_NAME) })
+    let is_library = old.join(INTERNAL).join("format.json").fs_is_file() || crate::library_paths::legacy(&old);
+    Some(if old.is_dir() && is_library { old } else { d.join(DEFAULT_NAME) })
 }
 
 pub fn default_dir() -> PathBuf {
